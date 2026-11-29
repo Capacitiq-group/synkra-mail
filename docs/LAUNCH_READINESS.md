@@ -183,3 +183,45 @@ green; every new page walked in a live browser against the seeded stack.
   progress; migration of message flags is pending (read/star state).
 - Domain renewal invoices are generated on demand; auto-renew charging on
   expiry-30d lands with the billing scheduler.
+
+---
+
+# Phase 12 — Org Admin Console (29 November 2026, commit f2f6074)
+
+The tenant-side administration surface, all backed by real endpoints
+(migration 010): organisation profile, departments, mailboxes **CRUD + bulk
+CSV import** (per-row results, one-time temp passwords), the full user suite
+(invite, roles, department assignment, suspend/resume, session revocation,
+**offboard with continuity routing** — sessions revoked, mailbox paused,
+addresses re-pointed to a colleague's mailbox so inbound mail keeps
+flowing), **address kinds** beyond aliases — groups (fan-out delivery with a
+single spam verdict), distribution lists, role addresses and **catch-all**
+(unique per domain, applied as a `RouteAddress` fallback) — company
+signature templates with a `{{field}}` resolver and policy enforcement
+(`off | default | enforced`; enforced is **server-checked** at signature
+save, not just client-side), an **org-level audit trail**, the **DSAR queue**
+(access/correction/erasure with 30-day due dates and a status workflow),
+**IP restrictions** (per-org CIDR allowlist enforced in the session
+middleware, fail-closed) and **SSO configuration** (OIDC/SAML issuer,
+metadata, client id, secret sealed at rest, enforced + JIT flags, metadata
+reachability test).
+
+Existing surfaces now run on real endpoints where they were stubbed: the
+security tabs' IP restrictions + SSO, DSAR pipeline, company signatures,
+org audit.
+
+Verified: `TestOrgAdminConsole` E2E (profile → departments → bulk CSV with
+invalid + duplicate rows → group/catch-all incl. second-catch-all refusal →
+member updates → template resolve → enforced-policy refusal/acceptance →
+offboard → DSAR → audit → SSO secret sealing → IP lockout 403);
+`make check` green; webmail `tsc`/`vite` green; every console tab walked
+live against the seeded stack.
+
+Open items from phase 12:
+- SSO is configuration-complete but the login-side handshake (OIDC redirect
+  flow, SAML POST binding) is not implemented yet — `enforced` is stored and
+  audited but password login is not yet disabled for SSO orgs.
+- Distribution lists fan out to internal mailboxes only; external SMTP relay
+  of distribution members is a Stage-B item.
+- Bulk CSV shows temp passwords once in the import summary; a
+  welcome-e-mail flow replaces this.

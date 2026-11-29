@@ -875,5 +875,21 @@ contacts/calendar/tasks backends, billing, DMARC/BIMI/MTA-STS/TLS-RPT services, 
 
 **Owner decisions unchanged**: sending gated on approval; mail never
 auto-deleted; Z1 S3 = config (phase-8 driver); POPIA review stays manual.
+---
+
+# 23. Phase 12 — Org Admin Console (2026-11-29)
+
+**Delivered** (commit f2f6074):
+- Org profile editing; departments with user assignment.
+- Mailboxes CRUD + bulk CSV (per-row results, one-time temp passwords).
+- User suite: invite, roles, department, suspend/resume, revoke sessions,
+  offboard with continuity routing (address re-pointing).
+- Address kinds: group (fan-out delivery), distribution, role, catch-all
+  (RouteAddress fallback, unique per domain).
+- Company signature templates: {{field}} resolver, default/locked,
+  policy off|default|enforced with server-side enforcement.
+- Org audit trail; DSAR queue (POPIA access/correction/erasure, 30-day due).
+- IP restrictions (CIDR allowlist, session-middleware enforced); SSO
+  configuration (secret sealed, metadata test; login handshake pending).
 
 *End of document.*
