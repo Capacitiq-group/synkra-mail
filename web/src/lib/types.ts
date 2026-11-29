@@ -1111,3 +1111,81 @@ export interface MigrationItemView {
   attempts: number;
   error?: string;
 }
+
+// ===== Phase 12 — org admin console =====
+
+export interface Department {
+  id: string;
+  name: string;
+  description?: string;
+  manager_user_id?: string;
+  member_count: number;
+  created_at: ISODateString;
+}
+
+export interface BulkResultRow {
+  row: number;
+  email: string;
+  ok: boolean;
+  error?: string;
+  user_id?: string;
+  temp_password?: string;
+}
+
+export interface SigTemplate {
+  id: string;
+  name: string;
+  body: string;
+  fields: string[];
+  is_default: boolean;
+  locked: boolean;
+  updated_at: ISODateString;
+}
+
+export interface OrgAuditEvent {
+  id: string;
+  actor: string;
+  action: string;
+  target: string;
+  reason?: string;
+  impersonated: boolean;
+  created_at: ISODateString;
+}
+
+export interface DsarItem {
+  id: string;
+  kind: 'access' | 'correction' | 'erasure';
+  subject_email: string;
+  status: 'received' | 'in_progress' | 'completed' | 'rejected';
+  notes?: string;
+  received_at: ISODateString;
+  due_at: ISODateString;
+  completed_at?: ISODateString;
+}
+
+export interface IPRestrictions {
+  enabled: boolean;
+  entries: { cidr: string; label?: string; created_at: ISODateString }[];
+}
+
+export interface SSOState {
+  configured: boolean;
+  protocol?: 'oidc' | 'saml';
+  issuer?: string;
+  metadata_url?: string;
+  client_id?: string;
+  domain?: string;
+  enforced?: boolean;
+  jit?: boolean;
+  secret_set?: boolean;
+}
+
+export interface OrgAddressRow {
+  id: string;
+  local: string;
+  kind: string;
+  mailbox_id?: string;
+  forward_target?: string;
+  members?: unknown[];
+  created_at: ISODateString;
+}

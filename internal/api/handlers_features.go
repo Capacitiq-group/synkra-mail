@@ -59,6 +59,23 @@ func (s *Server) handleCreateSignature(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "name required")
 		return
 	}
+	// Company signature policy (phase 12): an org with policy=enforced and a
+	// default template requires every user signature to carry the rendered
+	// template — the composer prefills it and the server refuses edits that
+	// strip it.
+	policy, tmpl, _ := store.GetSignaturePolicy(r.Context(), s.Store.Pool, ac.User.OrgID)
+	if policy == "enforced" && tmpl != nil {
+		values, verr := store.ResolverValues(r.Context(), s.Store.Pool, ac.User.OrgID, ac.User.ID)
+		if verr == nil {
+			must := store.RenderTemplate(tmpl.Body, values)
+			if !strings.Contains(req.HTML, must) && !strings.Contains(req.Text, must) {
+				writeErrorHint(w, http.StatusForbidden, "policy_enforced",
+					"The organisation signature policy requires the company template in every signature",
+					"start from the company template in Settings → Signatures")
+				return
+			}
+		}
+	}
 	sig := &store.Signature{
 		ID: uuid.New(), UserID: ac.User.ID, Name: req.Name,
 		HTML: req.HTML, Text: req.Text, IsDefault: req.IsDefault,

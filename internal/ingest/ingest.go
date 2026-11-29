@@ -191,6 +191,39 @@ func (d *Deps) DeliverInbound(ctx context.Context, raw []byte, envFrom, rcptTo s
 		folderSpecial = model.FolderJunk
 	}
 
+	// Group fan-out (phase 12): one spam verdict, one quota check for the
+	// org, then a copy to every member mailbox. A member that fails only
+	// loses its own copy; the message still counts as delivered when at
+	// least one member accepted.
+	if addr.Kind == "group" {
+		members, gerr := store.ExpandGroup(ctx, d.Store.Pool, addr.ID)
+		if gerr != nil || len(members) == 0 {
+			return nil, &SMTPError{Code: 550, Message: "5.1.1 group has no members"}
+		}
+		delivered := 0
+		var first *Result
+		for _, mid := range members {
+			mbm, merr := store.GetMailbox(ctx, d.Store.Pool, mid)
+			if merr != nil {
+				log.Printf("[ingest] group %s: member mailbox missing: %v", addr.Local, merr)
+				continue
+			}
+			r, derr := d.storeMessage(ctx, raw, envFrom, mbm, dom, av, score, folderSpecial)
+			if derr != nil {
+				log.Printf("[ingest] group %s: member delivery failed: %v", addr.Local, derr)
+				continue
+			}
+			delivered++
+			if first == nil {
+				first = r
+			}
+		}
+		if delivered == 0 {
+			return nil, &SMTPError{Code: 451, Message: "4.3.0 group delivery failed"}
+		}
+		return first, nil
+	}
+
 	res, err := d.storeMessage(ctx, raw, envFrom, mb, dom, av, score, folderSpecial)
 	if err != nil {
 		return nil, err

@@ -27,6 +27,7 @@ import { TasksRoute } from '@/routes/tasks/TasksRoute';
 import { SharedMailboxListRoute } from '@/routes/shared/SharedMailboxListRoute';
 import { SharedMailboxShellRoute } from '@/routes/shared/SharedMailboxShellRoute';
 import { SharedActivityRoute } from '@/routes/shared/SharedActivityRoute';
+import { OrgConsoleRoute } from '@/routes/console/OrgConsoleRoute';
 import { DomainsRoute } from '@/routes/domains/DomainsRoute';
 import { DomainDashboardRoute as DomainRegDashboard } from '@/routes/domains/DomainDashboardRoute';
 import { MigrationRoute } from '@/routes/migration/MigrationRoute';
@@ -89,6 +90,8 @@ export default function App() {
           <Route path="shared/:sharedMailboxId" element={<SharedMailboxShellRoute />} />
           <Route path="shared/:sharedMailboxId/:folderId" element={<SharedMailboxShellRoute />} />
           <Route path="shared/:sharedMailboxId/:folderId/:messageId" element={<SharedMailboxShellRoute />} />
+          {/* Org admin console (phase 12) */}
+          <Route path="settings/console" element={<OrgConsoleRoute />} />
           {/* Domains & DNS doctor (phase 11) */}
           <Route path="settings/domains" element={<DomainsRoute />} />
           <Route path="settings/domains/:domainId" element={<DomainRegDashboard />} />

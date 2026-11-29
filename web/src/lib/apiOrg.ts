@@ -8,7 +8,7 @@ import { request, qs, notAvailable, localId, nowIso,
   type TraceRaw, type StorageRaw, type QuarantineRaw, type SuppressionRaw, type OrgRaw, type UserViewRaw } from './apiCore'
 import type {
   AbuseCase, AddressEntry, AuditEvent, Calendar, CalendarEvent, Contact,
-  ContactGroup, DeliverabilitySummary, DeliveryTrace, Department,
+  ContactGroup, DeliverabilitySummary, DeliveryTrace,
   Domain, DsarRequest, FleetStats, HealthScore, ImpersonationSession,
   Mailbox, OrgProfile, OrgSummary, OrgUser, ProcessingRegisterEntry, QueueJob,
   QuarantineEntry, ReliabilityAlert, SchedulingLink, SharedMailbox,
@@ -352,11 +352,113 @@ export const orgApi = {
       locale: 'en-ZA',
     }
   },
-  updateProfile: (_patch: Partial<OrgProfile>): Promise<OrgProfile> => { void _patch; return notAvailable('Org profile editing', 'org API (register 7.x)') },
-  departments: async (): Promise<Department[]> => [],
-  createDepartment: (_name: string, _managerEmail?: string): Promise<Department> => { void _name; void _managerEmail; return notAvailable('Departments', 'org API (register 7.x)') },
-  updateDepartment: (_id: string, _patch: Partial<Department>): Promise<Department> => { void _id; void _patch; return notAvailable('Departments', 'org API (register 7.x)') },
-  deleteDepartment: (_id: string): Promise<void> => { void _id; return notAvailable('Departments', 'org API (register 7.x)') },
+  updateProfile: async (patch: Partial<OrgProfile>): Promise<OrgProfile> => {
+    const r = await request<{ profile: OrgProfile }>('/org/profile', { method: 'PUT', body: JSON.stringify(patch) })
+    return r.profile
+  },
+
+  // ===== Org admin console (phase 12 — real) =====
+  departments: async (): Promise<import('./types').Department[]> => {
+    const r = await request<{ departments: import('./types').Department[] }>('/org/departments')
+    return r.departments
+  },
+  createDepartment: async (name: string, description: string, manager_user_id?: string) => {
+    const r = await request<{ id: string }>('/org/departments', {
+      method: 'POST', body: JSON.stringify({ name, description, manager_user_id }),
+    })
+    return r.id
+  },
+  deleteDepartment: async (id: string) => {
+    await request(`/org/departments/${id}`, { method: 'DELETE' })
+  },
+  patchOrgUser: async (id: string, patch: { role?: string; department_id?: string }) => {
+    await request(`/org/users/${id}`, { method: 'PATCH', body: JSON.stringify(patch) })
+  },
+  offboardUser: async (id: string, continuityMailboxId: string) => {
+    const r = await request<{ note: string }>(`/org/users/${id}/offboard`, {
+      method: 'POST', body: JSON.stringify({ continuity_mailbox_id: continuityMailboxId }),
+    })
+    return r.note
+  },
+  bulkMailboxes: async (csv: string) => {
+    const r = await request<{ created: number; results: import('./types').BulkResultRow[] }>('/org/mailboxes/bulk', {
+      method: 'POST', body: JSON.stringify({ csv }),
+    })
+    return r
+  },
+  createOrgAddress: async (input: { local: string; domain_id: string; kind: string; mailbox_id?: string; members?: string[] }) => {
+    const r = await request<{ id: string; kind: string }>('/org/addresses', {
+      method: 'POST', body: JSON.stringify(input),
+    })
+    return r
+  },
+  setAddressMembers: async (id: string, members: string[]) => {
+    await request(`/org/addresses/${id}/members`, { method: 'POST', body: JSON.stringify({ members }) })
+  },
+  sigTemplates: async () => {
+    const r = await request<{ templates: import('./types').SigTemplate[]; policy: string }>('/org/signature-templates')
+    return r
+  },
+  createSigTemplate: async (name: string, body: string, is_default: boolean, locked: boolean) => {
+    const r = await request<{ template: import('./types').SigTemplate }>('/org/signature-templates', {
+      method: 'POST', body: JSON.stringify({ name, body, is_default, locked }),
+    })
+    return r.template
+  },
+  updateSigTemplate: async (id: string, patch: { name?: string; body?: string; is_default?: boolean; locked?: boolean }) => {
+    const r = await request<{ template: import('./types').SigTemplate }>(`/org/signature-templates/${id}`, {
+      method: 'PATCH', body: JSON.stringify(patch),
+    })
+    return r.template
+  },
+  deleteSigTemplate: async (id: string) => {
+    await request(`/org/signature-templates/${id}`, { method: 'DELETE' })
+  },
+  resolveSigTemplate: async (id: string, userId?: string) => {
+    const qs = userId ? `?user_id=${encodeURIComponent(userId)}` : ''
+    const r = await request<{ rendered: string; fields: Record<string, string> }>(`/org/signature-templates/${id}/resolve${qs}`)
+    return r
+  },
+  setSignaturePolicy: async (policy: 'off' | 'default' | 'enforced') => {
+    await request('/org/signature-policy', { method: 'POST', body: JSON.stringify({ policy }) })
+  },
+  orgAudit: async (): Promise<import('./types').OrgAuditEvent[]> => {
+    const r = await request<{ events: import('./types').OrgAuditEvent[] }>('/org/audit')
+    return r.events
+  },
+  dsar: async (): Promise<import('./types').DsarItem[]> => {
+    const r = await request<{ requests: import('./types').DsarItem[] }>('/org/dsar')
+    return r.requests
+  },
+  createDSAR: async (kind: string, subject_email: string, notes: string) => {
+    const r = await request<{ request: import('./types').DsarItem }>('/org/dsar', {
+      method: 'POST', body: JSON.stringify({ kind, subject_email, notes }),
+    })
+    return r.request
+  },
+  setDSARStatus: async (id: string, status: string, notes?: string) => {
+    await request(`/org/dsar/${id}/status`, { method: 'POST', body: JSON.stringify({ status, notes: notes ?? '' }) })
+  },
+  ipRestrictions: async (): Promise<import('./types').IPRestrictions> => {
+    return request<import('./types').IPRestrictions>('/org/ip-restrictions')
+  },
+  setIPRestrictions: async (enabled: boolean, entries: { cidr: string; label?: string }[]) => {
+    const r = await request<{ enabled: boolean; count: number }>('/org/ip-restrictions', {
+      method: 'PUT', body: JSON.stringify({ enabled, entries }),
+    })
+    return r
+  },
+  sso: async (): Promise<import('./types').SSOState> => {
+    return request<import('./types').SSOState>('/org/sso')
+  },
+  setSSO: async (input: { protocol: string; issuer: string; metadata_url: string; client_id: string; client_secret?: string; domain: string; enforced: boolean; jit: boolean }) => {
+    const r = await request<{ configured: boolean }>('/org/sso', { method: 'PUT', body: JSON.stringify(input) })
+    return r.configured
+  },
+  testSSO: async () => {
+    const r = await request<{ ok: boolean; error?: string; status?: number }>('/org/sso/test', { method: 'POST' })
+    return r
+  },
 
   users: async (): Promise<OrgUser[]> => {
     const { users } = await request<{ users: UserViewRaw[] }>('/org/users')
@@ -387,11 +489,22 @@ export const orgApi = {
   suspendUser: async (id: string) => {
     await request(`/org/users/${id}/suspend`, { method: 'POST' })
   },
+  resumeOrgUser: async (id: string) => {
+    await request(`/org/users/${id}/resume`, { method: 'POST' })
+  },
+  orgProfile: async (): Promise<{ display_name?: string; physical_address?: string; website?: string }> => {
+    const r = await request<{ profile: { display_name?: string; physical_address?: string; website?: string } }>('/org')
+    return r.profile ?? {}
+  },
+  updateOrgProfile: async (patch: { display_name: string; physical_address: string; website: string }) => {
+    const r = await request<{ profile: { display_name?: string; physical_address?: string; website?: string } }>('/org/profile', {
+      method: 'PUT', body: JSON.stringify(patch),
+    })
+    return r.profile
+  },
   revokeUserSessions: async (id: string) => {
     await request(`/org/users/${id}/revoke-sessions`, { method: 'POST' })
   },
-  offboardUser: (_id: string, _continuity: { route_to: string } | null): Promise<void> => { void _id; void _continuity; return notAvailable('Offboarding continuity', 'org API (register 12e continuity)') },
-  bulkImportUsers: (_file: File): Promise<{ imported: number; errors: { row: number; message: string }[] }> => { void _file; return notAvailable('Bulk user import', 'org API (register 7.x)') },
 
   mailboxes: async (): Promise<Mailbox[]> => {
     const { mailboxes } = await request<{ mailboxes: MailboxRaw[] }>('/mailboxes')
@@ -450,21 +563,71 @@ export const orgApi = {
     await request(`/org/shared-mailboxes/${id}/members`, { method: 'DELETE', body: JSON.stringify({ user_id: u.id }) })
   },
 
-  signatureTemplates: async () => [] as never as import('./types').CompanySignatureTemplate[],
-  createSignatureTemplate: (_t: Omit<import('./types').CompanySignatureTemplate, 'id'>): never => { void _t; return notAvailable('Company signatures', 'register 12c company admin') },
-  updateSignatureTemplate: (_id: string, _patch: Partial<import('./types').CompanySignatureTemplate>): never => { void _id; void _patch; return notAvailable('Company signatures', 'register 12c company admin') },
-  deleteSignatureTemplate: (_id: string): Promise<void> => { void _id; return notAvailable('Company signatures', 'register 12c company admin') },
+  // Company signature templates (phase 12, real).
+  signatureTemplates: async () => {
+    const r = await orgApi.sigTemplates()
+    return r.templates as unknown as import('./types').CompanySignatureTemplate[]
+  },
+  createSignatureTemplate: async (t: Omit<import('./types').CompanySignatureTemplate, 'id'>) => {
+    return orgApi.createSigTemplate(t.name, t.body_html, true, t.locked_nodes.length > 0)
+  },
+  updateSignatureTemplate: async (id: string, patch: Partial<import('./types').CompanySignatureTemplate>) => {
+    return orgApi.updateSigTemplate(id, patch)
+  },
+  deleteSignatureTemplate: async (id: string) => {
+    await orgApi.deleteSigTemplate(id)
+  },
 
-  auditLog: () => notAvailable('Org audit trail', 'audit API is staff-scoped (register 8.x)') as never as Promise<AuditEvent[]>,
-  dsarQueue: async (): Promise<DsarRequest[]> => [],
-  resolveDsar: (_id: string, _resolution: 'fulfilled' | 'rejected', _reason?: string): Promise<DsarRequest> => { void _id; void _resolution; void _reason; return notAvailable('DSAR pipeline', 'privacy centre (register 9.x)') },
-  ssoConfig: async (): Promise<{ provider: 'oidc' | 'saml' | null; enabled: boolean; metadata_url?: string }> => ({ provider: null, enabled: false, metadata_url: undefined }),
-  setSsoConfig: (_patch: { provider: 'oidc' | 'saml'; metadata_url: string; enabled: boolean }): Promise<void> => { void _patch; return notAvailable('SSO', 'register 14.5') },
-  ipRestrictions: async (): Promise<string[]> => [],
-  setIpRestrictions: (_cidrs: string[]): Promise<string[]> => { void _cidrs; return notAvailable('IP restrictions', 'register 8.x') },
+  // Org audit trail (phase 12, real).
+  auditLog: async (): Promise<AuditEvent[]> => {
+    const events = await orgApi.orgAudit()
+    return events.map((e) => ({
+      id: e.id,
+      actor_email: e.actor,
+      action: e.action,
+      resource: e.target,
+      ip: '',
+      at: e.created_at,
+      detail: e.reason ? { reason: e.reason } : undefined,
+    }))
+  },
+  // DSAR queue (phase 12, real).
+  dsarQueue: async (): Promise<DsarRequest[]> => {
+    const items = await orgApi.dsar()
+    return items.map((d) => ({
+      id: d.id,
+      kind: d.kind,
+      subject_email: d.subject_email,
+      subject_id: '',
+      status: d.status === 'in_progress' ? 'in_progress' : d.status,
+      received_at: d.received_at,
+      completed_at: d.completed_at,
+      resolution: d.status === 'completed' ? 'fulfilled' : d.status === 'rejected' ? 'rejected' : undefined,
+      reason: d.notes,
+    } as unknown as DsarRequest))
+  },
+
+  // Old-name wrappers kept for existing pages, now backed by the real endpoints.
+  resolveDsar: async (id: string, resolution: 'fulfilled' | 'rejected', reason?: string): Promise<import('./types').DsarItem | null> => {
+    await orgApi.setDSARStatus(id, resolution === 'fulfilled' ? 'completed' : 'rejected', reason)
+    return null
+  },
+  ssoConfig: async () => {
+    const s = await orgApi.sso()
+    return { provider: s.configured ? (s.protocol as 'oidc' | 'saml') : null, enabled: s.configured && !!s.enforced, metadata_url: s.metadata_url }
+  },
+  setSsoConfig: async (patch: { provider: 'oidc' | 'saml'; metadata_url: string; enabled: boolean }) => {
+    await orgApi.setSSO({
+      protocol: patch.provider, issuer: '', metadata_url: patch.metadata_url, client_id: '',
+      domain: '', enforced: patch.enabled, jit: true,
+    })
+  },
+  setIpRestrictions: async (cidrs: string[]): Promise<string[]> => {
+    await orgApi.setIPRestrictions(cidrs.length > 0, cidrs.map((c) => ({ cidr: c })))
+    return cidrs
+  },
 }
 
-// ---- staff admin (nested api.admin.*) ----
 
 export const adminApi = {
   listOrgs: async (status?: OrgSummary['status']): Promise<OrgSummary[]> => {
@@ -573,5 +736,3 @@ export const adminApi = {
   breachScope: (_params: { tenant_id: string; from: string; to: string; resources?: string }): never => { void _params; return notAvailable('Breach scope tool', 'staff tooling (register 8.x)') },
   supportLookup: (_email: string): never => { void _email; return notAvailable('Support lookup', 'staff tooling (register 8.x)') },
 }
-
-void localId

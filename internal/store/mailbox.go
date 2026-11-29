@@ -165,6 +165,19 @@ func RouteAddress(ctx context.Context, q Querier, domain, local string) (*model.
                 from mail.address where domain_id=$1 and local=$2`, d.ID, local)
 	var a model.Address
 	if err := row.Scan(&a.ID, &a.OrgID, &a.DomainID, &a.MailboxID, &a.Local, &a.Kind, &a.ForwardTarget, &a.IsPrimary, &a.AllowSendAs, &a.CreatedAt); err != nil {
+		// Catch-all fallback (phase 12): an unlisted local part on a domain
+		// with a catch_all address delivers to its target mailbox.
+		return CatchAllAddress(ctx, q, d)
+	}
+	return &a, d, nil
+}
+
+// CatchAllAddress loads the domain's catch_all row, if any.
+func CatchAllAddress(ctx context.Context, q Querier, d *model.Domain) (*model.Address, *model.Domain, error) {
+	row := q.QueryRow(ctx, `select id, org_id, domain_id, mailbox_id, local, kind, coalesce(forward_target,''), is_primary, allow_send_as, created_at
+                from mail.address where domain_id=$1 and kind='catch_all'`, d.ID)
+	var a model.Address
+	if err := row.Scan(&a.ID, &a.OrgID, &a.DomainID, &a.MailboxID, &a.Local, &a.Kind, &a.ForwardTarget, &a.IsPrimary, &a.AllowSendAs, &a.CreatedAt); err != nil {
 		return nil, nil, notFound(err)
 	}
 	return &a, d, nil

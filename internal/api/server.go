@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -63,6 +65,31 @@ func (s *Server) Routes() http.Handler {
 			r.Post("/mailboxes/{id}/resume", s.handleResumeOwnMailbox)
 
 			// Org users and shared mailboxes (register §2.6-2.9).
+			// Org admin console (phase 12)
+			r.Get("/org/departments", s.handleListDepartments)
+			r.Post("/org/departments", s.handleCreateDepartment)
+			r.Delete("/org/departments/{id}", s.handleDeleteDepartment)
+			r.Patch("/org/users/{id}", s.handlePatchOrgUser)
+			r.Post("/org/users/{id}/offboard", s.handleOffboardUser)
+			r.Post("/org/mailboxes/bulk", s.handleBulkMailboxes)
+			r.Post("/org/addresses", s.handleCreateOrgAddress)
+			r.Post("/org/addresses/{id}/members", s.handleSetAddressMembers)
+			r.Get("/org/signature-templates", s.handleListSigTemplates)
+			r.Post("/org/signature-templates", s.handleCreateSigTemplate)
+			r.Patch("/org/signature-templates/{id}", s.handleUpdateSigTemplate)
+			r.Delete("/org/signature-templates/{id}", s.handleDeleteSigTemplate)
+			r.Get("/org/signature-templates/{id}/resolve", s.handleResolveSigTemplate)
+			r.Post("/org/signature-policy", s.handleSetSignaturePolicy)
+			r.Get("/org/audit", s.handleOrgAudit)
+			r.Get("/org/dsar", s.handleListDSAR)
+			r.Post("/org/dsar", s.handleCreateDSAR)
+			r.Post("/org/dsar/{id}/status", s.handleSetDSARStatus)
+			r.Get("/org/ip-restrictions", s.handleGetIPRestrictions)
+			r.Put("/org/ip-restrictions", s.handleSetIPRestrictions)
+			r.Get("/org/sso", s.handleGetSSO)
+			r.Put("/org/sso", s.handleSetSSO)
+			r.Post("/org/sso/test", s.handleTestSSO)
+			r.Put("/org/profile", s.handleUpdateOrgProfile)
 			r.Get("/org/users", s.handleListOrgUsers)
 			r.Post("/org/users/{id}/suspend", s.handleSuspendOrgUser)
 			r.Post("/org/users/{id}/resume", s.handleResumeOrgUser)
@@ -250,6 +277,21 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid or expired session")
 			return
+		}
+		// IP restrictions (phase 12): when the org enables them, every
+		// session request must originate from an allowlisted CIDR.
+		if on, oerr := store.IPRestrictionsEnabled(r.Context(), s.Store.Pool, ac.User.OrgID); oerr == nil && on {
+			ra, _, _ := net.SplitHostPort(r.RemoteAddr)
+			ip, perr := netip.ParseAddr(ra)
+			if perr == nil {
+				okIP, aerr := store.IPAllowed(r.Context(), s.Store.Pool, ac.User.OrgID, ip)
+				if aerr == nil && !okIP {
+					writeErrorHint(w, http.StatusForbidden, "ip_restricted",
+						"This network is not on the organisation's IP allowlist",
+						"ask the org admin to add your egress CIDR")
+					return
+				}
+			}
 		}
 		if ac.Org.Status == "suspended" {
 			// A suspended org keeps exactly logout and the status read (register

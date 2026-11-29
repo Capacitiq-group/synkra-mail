@@ -13,7 +13,7 @@ export function IpRestrictionsTab() {
   const [entries, setEntries] = useState<string[]>([]);
   const [newCidr, setNewCidr] = useState('');
 
-  useEffect(() => { if (q.data) setEntries(q.data); }, [q.data]);
+  useEffect(() => { if (q.data) setEntries(Array.isArray(q.data) ? q.data : q.data.entries.map((e) => e.cidr)); }, [q.data]);
 
   function add() {
     const v = newCidr.trim();
@@ -75,7 +75,7 @@ export function IpRestrictionsTab() {
         )}
 
         <div className="flex justify-end gap-2 pt-2 border-t border-line">
-          <Button variant="secondary" onClick={() => setEntries(q.data ?? [])} disabled={!q.data}>Reset</Button>
+          <Button variant="secondary" onClick={() => setEntries(Array.isArray(q.data) ? q.data : (q.data?.entries.map((e) => e.cidr) ?? []))} disabled={!q.data}>Reset</Button>
           <Button variant="primary" onClick={save} loading={set.isPending}>Save restrictions</Button>
         </div>
       </div>

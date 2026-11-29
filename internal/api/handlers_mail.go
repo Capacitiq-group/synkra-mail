@@ -1195,9 +1195,11 @@ func (s *Server) handleGetOrg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub, _ := store.GetActiveSubscription(r.Context(), s.Store.Pool, org.ID)
+	profile, _ := store.GetOrgProfile(r.Context(), s.Store.Pool, org.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"org":          orgView(org),
 		"subscription": sub,
+		"profile":      profile,
 	})
 }
 
