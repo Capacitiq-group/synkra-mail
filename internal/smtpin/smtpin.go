@@ -162,7 +162,14 @@ func (s *inboundSession) Rcpt(to string, opts *gosmtp.RcptOptions) error {
 	if err != nil {
 		return &gosmtp.SMTPError{Code: 501, Message: "bad recipient"}
 	}
-	_, _, rerr := store.RouteAddress(context.Background(), s.srv.Deps.Store.Pool, domain, local)
+	addr, _, rerr := store.RouteAddress(context.Background(), s.srv.Deps.Store.Pool, domain, local)
+	if rerr == nil && addr.Kind == "forward" {
+		// Fix-list item 20: forwarding defers forever (451 at DATA), so
+		// accept-then-bounce is worse than an honest refusal at RCPT —
+		// external senders retry a 451 forever. SRS forwarding is a Stage-B
+		// item; until then the alias kind is refused at RCPT.
+		return &gosmtp.SMTPError{Code: 550, EnhancedCode: gosmtp.EnhancedCode{5, 1, 1}, Message: "forwarding addresses are not enabled on this deployment"}
+	}
 	if rerr != nil {
 		if errors.Is(rerr, store.ErrNotFound) {
 			// Distinguish: unhosted domain → 554 (relay attempt), unknown user → 550.
