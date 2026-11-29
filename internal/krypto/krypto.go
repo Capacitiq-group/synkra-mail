@@ -1,6 +1,7 @@
 package krypto
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -228,4 +229,30 @@ func TOTPAuthURL(issuer, account, secret string) string {
 func urlQueryEscape(s string) string {
 	replacer := strings.NewReplacer("%", "%25", " ", "%20", ":", "%3A", "/", "%2F", "?", "%3F", "&", "%26", "=", "%3D", "#", "%23")
 	return replacer.Replace(s)
+}
+
+// ---- argon2 resource control (fix-list item 18) ----
+
+// argonSlots caps concurrent argon2id computations (each costs ~48 MiB and
+// 3 passes): a login flood can no longer exhaust memory. The cap is generous
+// (16) so normal logins never contend.
+var argonSlots = make(chan struct{}, 16)
+
+// AcquireArgonSlot blocks until a slot is free or the context is done.
+func AcquireArgonSlot(ctx context.Context) (func(), error) {
+	select {
+	case argonSlots <- struct{}{}:
+		return func() { <-argonSlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// BurnArgon performs one dummy argon2id run so unknown-account and
+// disabled-account logins take the same time as real verifications (timing
+// parity — no account enumeration via response latency).
+func BurnArgon() {
+	salt := make([]byte, argonSaltLen)
+	_, _ = rand.Read(salt)
+	_ = argon2.IDKey([]byte("timing-parity-dummy"), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 }

@@ -111,6 +111,10 @@ func (s *Service) Login(ctx context.Context, email, password, ip, userAgent, tot
 		return nil, "", err
 	}
 	if len(users) == 0 {
+		// Fix-list item 18: run the same argon2 work a known account would,
+		// so response timing cannot distinguish "unknown e-mail" from
+		// "wrong password".
+		krypto.BurnArgon()
 		store.RecordLoginAttempt(ctx, s.Store.Pool, email, ip, false)
 		return nil, "", ErrInvalidCredentials
 	}
@@ -119,7 +123,17 @@ func (s *Service) Login(ctx context.Context, email, password, ip, userAgent, tot
 		store.RecordLoginAttempt(ctx, s.Store.Pool, email, ip, false)
 		return nil, "", ErrAmbiguousLogin
 	}
+	// Fix-list item 18: argon2id costs ~48 MiB per verification — an
+	// unbounded concurrent login flood exhausts memory. The semaphore caps
+	// how many verifications run at once; excess waiters add the same
+	// latency a slow login would (still bounded, still correct).
+	release, rerr := krypto.AcquireArgonSlot(ctx)
+	if rerr != nil {
+		return nil, "", rerr
+	}
+	defer release()
 	if u.Status != "active" || u.PasswordHash == "" {
+		krypto.BurnArgon() // timing parity (fix-list item 18)
 		store.RecordLoginAttempt(ctx, s.Store.Pool, email, ip, false)
 		return nil, "", ErrInvalidCredentials
 	}
