@@ -298,8 +298,26 @@ func (s *Server) lookup(z *zoneView, qname string, qtype uint16) ([]dns.RR, bool
 }
 
 // Handler is the authoritative query handler (single entry for UDP and TCP;
-// AXFR is dispatched here and only honoured over TCP).
+// AXFR is dispatched here and only honoured over TCP). A panic in any query
+// path is answered with SERVFAIL, never allowed to kill the server
+// (fix-list item 4).
 func (s *Server) Handler(w dns.ResponseWriter, r *dns.Msg) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[dnssvc] panic on query %v: %v", r.Question, rec)
+			m := new(dns.Msg)
+			m.SetRcode(r, dns.RcodeServerFailure)
+			_ = w.WriteMsg(m)
+		}
+	}()
+	if len(r.Question) == 0 {
+		// Normally intercepted by miekg's MsgAcceptFunc, but the handler is
+		// also mounted on custom servers — never index unchecked.
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeFormatError)
+		_ = w.WriteMsg(m)
+		return
+	}
 	if _, isTCP := w.RemoteAddr().(*net.TCPAddr); isTCP && len(r.Question) == 1 &&
 		r.Question[0].Qtype == dns.TypeAXFR && !r.Response && r.Opcode == dns.OpcodeQuery {
 		s.HandleAXFR(w, r)
@@ -453,19 +471,46 @@ func (s *Server) HandleAXFR(w dns.ResponseWriter, r *dns.Msg) {
 		_ = w.WriteMsg(m)
 		return
 	}
+	// Snapshot the zone under the read lock and RELEASE it before doing any
+	// IO. The old code held RLock (defer) and then took the write lock to
+	// bump the counter — a self-deadlock that also blocked every later
+	// reader (fix-list item 3).
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	m := new(dns.Msg)
-	m.SetReply(r)
-	m.Authoritative = true
-	// SOA — records — SOA (the AXFR frame).
-	m.Answer = append(m.Answer, z.soa)
+	soa := z.soa
+	answers := make([]dns.RR, 0, len(z.answers))
 	for _, name := range sortedKeys(z.answers) {
-		m.Answer = append(m.Answer, z.answers[name]...)
+		answers = append(answers, z.answers[name]...)
 	}
-	m.Answer = append(m.Answer, z.soa)
-	m.Truncate(dns.MaxMsgSize)
-	_ = w.WriteMsg(m)
+	s.mu.RUnlock()
+
+	// Stream SOA…records…SOA across as many messages as the zone needs.
+	// A single Truncate() cut big zones to the first message only.
+	const axfrMsgLimit = 60000 // safe under the 64 KiB TCP DNS limit
+	writeEnvelope := func(answer []dns.RR) bool {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Authoritative = true
+		m.Answer = answer
+		return w.WriteMsg(m) == nil
+	}
+	var cur []dns.RR
+	cur = append(cur, soa)
+	probe := new(dns.Msg)
+	for _, rr := range answers {
+		cur = append(cur, rr)
+		probe.Answer = cur
+		if len(cur) > 1 && probe.Len() > axfrMsgLimit {
+			// This RR overflowed the message: move it to the next one.
+			cur = cur[:len(cur)-1]
+			if !writeEnvelope(cur) {
+				return
+			}
+			cur = []dns.RR{rr}
+		}
+	}
+	cur = append(cur, soa) // the AXFR frame ends with the SOA
+	_ = writeEnvelope(cur)
+
 	s.mu.Lock()
 	s.AXFRs++
 	s.mu.Unlock()

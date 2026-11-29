@@ -209,3 +209,91 @@ func TestRRLDropsFlood(t *testing.T) {
 		t.Fatalf("RRL must drop the flood: client-side drops=%d server drops=%d", dropped, s.RRLDrops)
 	}
 }
+
+// Fix-list item 3: after an AXFR the server must still answer queries. The
+// old handler held RLock (defer) and then took the write lock to bump the
+// counter — a guaranteed deadlock that also blocked every later reader.
+func TestAXFRThenFollowUpQuery(t *testing.T) {
+	s, _, tcp := startEdge(t, &memProvider{zones: []Zone{testZone()}},
+		ServerOptions{AXFRAllowCIDR: []string{"127.0.0.0/8"}})
+	r := query(t, tcp, "customer.co.za", dns.TypeAXFR, "tcp")
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) < 5 {
+		t.Fatalf("AXFR: rcode=%d answers=%d", r.Rcode, len(r.Answer))
+	}
+	if s.AXFRs != 1 {
+		t.Fatalf("AXFR counter = %d, want 1", s.AXFRs)
+	}
+	// The follow-up query must be answered — no deadlock, no leak.
+	r = query(t, tcp, "customer.co.za", dns.TypeA, "tcp")
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 {
+		t.Fatalf("follow-up after AXFR: rcode=%d answers=%d", r.Rcode, len(r.Answer))
+	}
+	// A second transfer must also work (the writer lock is reachable again).
+	r = query(t, tcp, "customer.co.za", dns.TypeAXFR, "tcp")
+	if r.Rcode != dns.RcodeSuccess {
+		t.Fatalf("second AXFR rcode=%d", r.Rcode)
+	}
+	if s.AXFRs != 2 {
+		t.Fatalf("AXFR counter = %d, want 2", s.AXFRs)
+	}
+}
+
+// Fix-list item 3: a zone large enough to overflow one DNS message streams
+// across multiple AXFR messages; every message but the last is
+// continuation (no SOA), the last ends with the SOA.
+func TestAXFRStreamsAcrossMessages(t *testing.T) {
+	z := testZone()
+	for i := 0; i < 1200; i++ { // ~1200 RRs → well past one 64 KiB message
+		z.Records = append(z.Records, Record{
+			Name: "host" + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)) + string(rune('a'+(i/676)%26)) + string(rune('0'+i%10)),
+			RRType: "TXT", RData: "pad-" + strings.Repeat("x", 60), TTL: 300,
+		})
+	}
+	_, _, tcp := startEdge(t, &memProvider{zones: []Zone{z}},
+		ServerOptions{AXFRAllowCIDR: []string{"127.0.0.0/8"}})
+
+	xfr := new(dns.Transfer)
+	m := new(dns.Msg)
+	m.SetQuestion(dns.Fqdn("customer.co.za"), dns.TypeAXFR)
+	in, err := xfr.In(m, tcp)
+	if err != nil {
+		t.Fatalf("axfr stream: %v", err)
+	}
+	msgs := 0
+	first, last := false, false
+	for env := range in {
+		msgs++
+		if len(env.RR) > 0 {
+			if _, ok := env.RR[0].(*dns.SOA); ok && msgs == 1 {
+				first = true
+			}
+			if _, ok := env.RR[len(env.RR)-1].(*dns.SOA); ok {
+				last = true
+			}
+		}
+	}
+	if msgs < 2 {
+		t.Fatalf("expected multiple AXFR messages, got %d", msgs)
+	}
+	if !first {
+		t.Fatal("first message must begin with the SOA")
+	}
+	if !last {
+		t.Fatal("last message must end with the SOA")
+	}
+}
+
+// Fix-list item 4: a query with zero questions gets FORMERR — not a panic.
+func TestZeroQuestionsReturnsFormErr(t *testing.T) {
+	_, udp, _ := startEdge(t, &memProvider{zones: []Zone{testZone()}}, ServerOptions{})
+	c := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
+	m := new(dns.Msg)
+	m.Id = dns.Id()
+	r, _, err := c.Exchange(m, udp)
+	if err != nil {
+		t.Fatalf("zero-question exchange: %v", err)
+	}
+	if r.Rcode != dns.RcodeFormatError {
+		t.Fatalf("zero questions: rcode=%d, want FORMERR", r.Rcode)
+	}
+}
