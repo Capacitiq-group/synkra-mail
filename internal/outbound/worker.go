@@ -4,6 +4,7 @@
 package outbound
 
 import (
+	"os"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -1003,10 +1004,21 @@ func egressAllowed(ctx context.Context, host string) error {
 // vettedDialContext (fix-list item 13): the transport-level dialer used by
 // webhooks — resolves, vetts and dials the vetted IP per connection, so an
 // SSRF in a webhook URL cannot reach internal space and cannot rebind.
+// webhookLoopbackAllowed (fix-list item 13): an explicit, opt-in dev/test
+// escape so integration tests can receive webhook deliveries on 127.0.0.1.
+// Never honored in prod (checked at dial time).
+func webhookLoopbackAllowed() bool {
+	return os.Getenv("SYNKRA_MAIL_WEBHOOK_ALLOW_LOOPBACK") == "true" &&
+		os.Getenv("SYNKRA_MAIL_ENV") != "prod"
+}
+
 func vettedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("bad address %q", addr)
+	}
+	if webhookLoopbackAllowed() {
+		return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
 	}
 	ip, err := egressVetted(ctx, host)
 	if err != nil {

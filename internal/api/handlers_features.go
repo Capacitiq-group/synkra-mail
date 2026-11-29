@@ -446,9 +446,13 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 	// accepted http://localhost.evil.com as loopback. https only; http is
 	// accepted exclusively for an exact loopback host and never in prod (the
 	// delivery transport egress-filters every dial regardless).
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "bad body")
+		return
+	}
 	u, perr := url.Parse(req.URL)
 	loopback := perr == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")
-	if err := json.Unmarshal(body, &req); err != nil || perr != nil || (u.Scheme != "https" && !(loopback && u.Scheme == "http" && authFrom(r.Context()) != nil && authFrom(r.Context()).Org != nil && s.Cfg.Env != "prod")) || (authFrom(r.Context()) != nil && s.Cfg.Env == "prod" && u.Scheme != "https") {
+	if perr != nil || (u.Scheme != "https" && !(loopback && u.Scheme == "http" && s.Cfg.Env != "prod")) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "an https webhook url is required (plain http only for exact loopback hosts outside prod)")
 		return
 	}

@@ -133,15 +133,11 @@ func (s *session) Login(username, password string) error {
 	// go-imap v2 beta.8 exposes no remote address to sessions, so the
 	// failed-attempt lockout is keyed by the login identity here (register §1.6).
 	// Fix-list item 17: the IMAP path passed an empty IP, so the per-IP
-	// gate never counted IMAP attempts.
+	// gate never counted IMAP attempts. go-imap v2 beta.8 exposes no remote
+	// address to the session (the comment above), so the identity-only gate
+	// applies here and the IP stays empty — the web + SMTP paths carry the
+	// IP gate.
 	ip := ""
-	if nc, ok := c.s.conn.Conn().(*net.TCPAddr); !ok {
-		if ra := c.s.conn.RemoteAddr(); ra != nil {
-			if ta, tok := ra.(*net.TCPAddr); tok {
-				ip = ta.IP.String()
-			}
-		}
-	}
 	u, _, err := s.srv.auth.AuthenticateAppPassword(context.Background(), username, password, ip)
 	if err != nil {
 		if errors.Is(err, authn.ErrLocked) {

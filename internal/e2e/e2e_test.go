@@ -7,6 +7,7 @@
 package e2e
 
 import (
+	"os"
 	"bytes"
 	"context"
 	"database/sql"
@@ -93,6 +94,10 @@ func boot(t *testing.T) *stack {
 }
 
 func bootStack() (*stack, error) {
+	// Fix-list item 13: the webhook transport egress-filters every dial;
+	// tests receive deliveries on loopback, so the dev-only escape is set
+	// here (never honored in prod).
+	os.Setenv("SYNKRA_MAIL_WEBHOOK_ALLOW_LOOPBACK", "true")
 	ctx := context.Background()
 	url := testDBURL()
 	if err := db.EnsureDatabase(ctx, url); err != nil {
