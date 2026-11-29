@@ -3,6 +3,10 @@
 package api
 
 import (
+	"time"
+
+	"sync"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -182,14 +186,6 @@ func (s *Server) Routes() http.Handler {
 			r.Get("/domains/{id}/dns", s.handleDomainDNS)
 			r.Get("/domains/{id}/doctor", s.handleDomainDoctor)
 			r.Get("/domains/{id}", s.handleDomainDetail)
-			r.Put("/domains/{id}/nameservers", s.handleDomainNameservers)
-			r.Post("/domains/{id}/transfer-lock", s.handleDomainTransferLock)
-			r.Post("/domains/{id}/whois-privacy", s.handleDomainWhoisPrivacy)
-			r.Post("/domains/{id}/auto-renew", s.handleDomainAutoRenew)
-			r.Put("/domains/{id}/registrant", s.handleDomainRegistrant)
-			r.Post("/domains/{id}/epp", s.handleDomainEPP)
-			r.Post("/domains/{id}/transfer-out", s.handleDomainTransferOut)
-			r.Post("/domains/{id}/renew", s.handleDomainRenew)
 			r.Post("/domains/{id}/sync", s.handleDomainSync)
 			r.Post("/domains/{id}/rotate-dkim", s.handleStageDKIMRotation)
 			r.Post("/domains/{id}/activate-dkim", s.handleActivateDKIMRotation)
@@ -215,6 +211,26 @@ func (s *Server) Routes() http.Handler {
 				r.Post("/me/password", s.handleChangeOwnPassword)
 				r.Post("/org/shared-mailboxes/{id}/members", s.handleAddSharedMailboxMember)
 				r.Delete("/org/shared-mailboxes/{id}/members", s.handleRemoveSharedMailboxMember)
+			})
+
+			// Registrar mutations (fix-list item 9): a domain is money and
+			// identity — admin/owner only and never while impersonating.
+			// Previously these were org-membership checks only.
+			r.Group(func(r chi.Router) {
+				r.Use(s.requireNotImpersonating, s.requireOrgAdmin)
+				r.Put("/domains/{id}/nameservers", s.handleDomainNameservers)
+				r.Post("/domains/{id}/transfer-lock", s.handleDomainTransferLock)
+				r.Post("/domains/{id}/whois-privacy", s.handleDomainWhoisPrivacy)
+				r.Post("/domains/{id}/auto-renew", s.handleDomainAutoRenew)
+				r.Put("/domains/{id}/registrant", s.handleDomainRegistrant)
+				r.Post("/domains/{id}/transfer-out", s.handleDomainTransferOut)
+				r.Post("/domains/{id}/renew", s.handleDomainRenew)
+			})
+			// The EPP code is the registrar credential: throttled per user
+			// on top of the admin guard (fix-list item 9 step-up).
+			r.Group(func(r chi.Router) {
+				r.Use(s.requireNotImpersonating, s.requireOrgAdmin, s.eppThrottle)
+				r.Post("/domains/{id}/epp", s.handleDomainEPP)
 			})
 		})
 
@@ -335,6 +351,61 @@ func (s *Server) requireStaff(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxAuth, ac)))
 	})
+}
+
+// requireOrgAdmin (fix-list item 9): registrar routes need owner/admin.
+func (s *Server) requireOrgAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ac := authFrom(r.Context())
+		if ac == nil || !orgAdminOnly(ac) {
+			writeError(w, http.StatusForbidden, "forbidden", "org admin only")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// eppThrottle (fix-list item 9): the EPP step-up is rate-limited per user —
+// 5 attempts per 10 minutes — so a phished admin session cannot brute-force
+// or hammer the registrar credential gate.
+var eppLimiterShared = &eppLimiter{hits: map[uuid.UUID][]time.Time{}}
+
+func (s *Server) eppThrottle(next http.Handler) http.Handler {
+	return eppLimiterShared.middleware(next)
+}
+
+type eppLimiter struct {
+	mu   sync.Mutex
+	hits map[uuid.UUID][]time.Time
+}
+
+func (l *eppLimiter) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ac := authFrom(r.Context())
+		if ac != nil && !l.allow(ac.User.ID, time.Now()) {
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many EPP attempts; wait 10 minutes")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (l *eppLimiter) allow(u uuid.UUID, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var kept []time.Time
+	for _, t := range l.hits[u] {
+		if now.Sub(t) < 10*time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= 5 {
+		l.hits[u] = kept
+		return false
+	}
+	kept = append(kept, now)
+	l.hits[u] = kept
+	return true
 }
 
 // requireNotImpersonating: the backdoor-closure middleware (audit item 3).
