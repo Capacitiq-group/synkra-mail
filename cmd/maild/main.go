@@ -284,7 +284,7 @@ func main() {
 	}
 
 	if roles["tracker"] {
-		tracker := trackingd.New(cfg.HTTPAddr+"/api/v1/internal/tracking/events", []byte(cfg.TrackingSecret))
+		tracker := trackingd.New(cfg.CoreBaseURL()+"/api/v1/internal/tracking/events", []byte(cfg.TrackingSecret))
 		httpT := &http.Server{
 			Addr:              cfg.TrackerAddr,
 			Handler:           tracker.Routes(),

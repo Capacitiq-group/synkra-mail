@@ -49,6 +49,7 @@ type Config struct {
 	SubmissionAddr string // submission listener (ports 465/587 prod; STARTTLS dev)
 	IMAPAddr       string // IMAP listener (port 993 prod)
 	HTTPAddr       string // internal API (webmail + admin clients)
+	CoreURL        string // explicit core base URL for cross-process callers (fix-list item 2)
 	TrackerAddr    string // isolated tracking service listener
 	TrackerURL     string // public base URL of the tracker (used for URL rewriting)
 
@@ -233,6 +234,7 @@ func Load() (*Config, error) {
 		SubmissionAddr: envStr("SYNKRA_MAIL_SUBMISSION_ADDR", "127.0.0.1:2587"),
 		IMAPAddr:       envStr("SYNKRA_MAIL_IMAP_ADDR", "127.0.0.1:1143"),
 		HTTPAddr:       envStr("SYNKRA_MAIL_HTTP_ADDR", "127.0.0.1:8080"),
+		CoreURL:        envStr("SYNKRA_MAIL_CORE_URL", ""),
 		TrackerAddr:    envStr("SYNKRA_MAIL_TRACKER_ADDR", "127.0.0.1:8081"),
 		TrackerURL:     envStr("SYNKRA_MAIL_TRACKER_URL", "http://127.0.0.1:8081"),
 
@@ -521,4 +523,20 @@ func envListDefault(key, def string) []string {
 		return envList(def)
 	}
 	return envList(os.Getenv(key))
+}
+
+// CoreBaseURL (fix-list item 2): the scheme-qualified base URL of the mail
+// core's internal API. Host:port alone (the HTTPAddr default) made
+// http.NewRequest fail in the tracker, so opens, clicks and unsubscribes
+// were never recorded. SYNKRA_MAIL_CORE_URL overrides (e.g. when the core
+// sits behind TLS or a different host).
+func (c Config) CoreBaseURL() string {
+	if c.CoreURL != "" {
+		return strings.TrimRight(c.CoreURL, "/")
+	}
+	addr := c.HTTPAddr
+	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
+		return strings.TrimRight(addr, "/")
+	}
+	return "http://" + addr
 }
