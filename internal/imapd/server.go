@@ -7,15 +7,14 @@ package imapd
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
 	"sort"
 	"strings"
 	"sync"
+	"synkra.email/mail/internal/tlsmgr"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -75,11 +74,9 @@ func New(cfg *config.Config, st *store.Store, auth *authn.Service, blobs blob.St
 		InsecureAuth: cfg.Env != "prod", // prod: TLS required before AUTH (Section 6.1)
 	}
 	if cfg.TLSEnabled {
-		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
-		if err != nil {
-			panic(fmt.Sprintf("imap tls: %v", err))
-		}
-		s.opts.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		// Fix-list item 5: reloading certificate manager (renewals without
+		// restart; SIGHUP forces a re-read).
+		s.opts.TLSConfig = tlsmgr.For(cfg.TLSCertFile, cfg.TLSKeyFile).TLSConfig()
 	}
 	return s
 }

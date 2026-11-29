@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"synkra.email/mail/internal/tlsmgr"
 	"syscall"
 	"time"
 
@@ -195,6 +196,16 @@ func main() {
 		go func() { errCh <- imap.ListenAndServe() }()
 		log.Printf("[imap] listening on %s", cfg.IMAPAddr)
 	}
+
+	// Fix-list item 5: SIGHUP re-reads certificate files on every listener
+	// (certbot deploy hook sends SIGHUP; mtimes are also watched).
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGHUP)
+	go func() {
+		for range sigCh {
+			tlsmgr.ReloadAll()
+		}
+	}()
 
 	// IMAP migration assistant worker (phase 11): polls every 10s for
 	// queued/resumed jobs and processes them one item at a time. Pause/cancel

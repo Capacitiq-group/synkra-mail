@@ -59,6 +59,7 @@ type Config struct {
 	TLSEnabled  bool
 
 	SubmissionTLSAddr string // implicit-TLS submission (465 prod). Empty = disabled (dev).
+	IMAPSAddr         string // implicit-TLS IMAP (993 prod). Empty = disabled (dev).
 
 	// OutboundTransport names the delivery transport explicitly (audit item 7):
 	// "auto" = smtp in prod, loopback in dev; "loopback" | "smtp" force it in
@@ -200,8 +201,9 @@ type Breaker struct {
 var ErrProdConfig = errors.New("unsafe production configuration")
 
 func Load() (*Config, error) {
+	env := envStr("SYNKRA_MAIL_ENV", "dev")
 	c := &Config{
-		Env: envStr("SYNKRA_MAIL_ENV", "dev"),
+		Env: env,
 
 		PlatformDomain: envStr("SYNKRA_MAIL_PLATFORM_DOMAIN", "synkra.email"),
 		TrackingHost:   envStr("SYNKRA_MAIL_TRACKING_HOST", "trk.synkra.email"),
@@ -240,7 +242,8 @@ func Load() (*Config, error) {
 
 		TLSCertFile:       envStr("SYNKRA_MAIL_TLS_CERT", ""),
 		TLSKeyFile:        envStr("SYNKRA_MAIL_TLS_KEY", ""),
-		SubmissionTLSAddr: envStr("SYNKRA_MAIL_SUBMISSION_TLS_ADDR", ""),
+		SubmissionTLSAddr: envStr("SYNKRA_MAIL_SUBMISSION_TLS_ADDR", prodDefault(env, ":465")),
+		IMAPSAddr:         envStr("SYNKRA_MAIL_IMAPS_ADDR", prodDefault(env, ":993")),
 
 		OutboundTransport: envStr("SYNKRA_MAIL_OUTBOUND_TRANSPORT", "auto"),
 		OutboundSourceIP:  envStr("SYNKRA_MAIL_OUTBOUND_SOURCE_IP", ""),
@@ -539,4 +542,13 @@ func (c Config) CoreBaseURL() string {
 		return strings.TrimRight(addr, "/")
 	}
 	return "http://" + addr
+}
+
+// prodDefault (fix-list item 5): implicit-TLS listeners default on in prod
+// (465 submission, 993 IMAP) and off in dev, where tests run plaintext.
+func prodDefault(env, prodValue string) string {
+	if env == "prod" {
+		return prodValue
+	}
+	return ""
 }

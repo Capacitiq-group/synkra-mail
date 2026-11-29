@@ -5,13 +5,12 @@ package smtpin
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync"
+	"synkra.email/mail/internal/tlsmgr"
 	"time"
 
 	spf "blitiri.com.ar/go/spf"
@@ -49,18 +48,12 @@ func New(cfg *config.Config, deps *ingest.Deps) *Server {
 	srv.WriteTimeout = 2 * time.Minute
 	srv.EnableREQUIRETLS = false
 	if cfg.TLSEnabled {
-		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{*mustCert(cfg)}}
+		// Fix-list item 5: certificates reload from disk on change/SIGHUP
+		// instead of being frozen at boot.
+		srv.TLSConfig = tlsmgr.For(cfg.TLSCertFile, cfg.TLSKeyFile).TLSConfig()
 	}
 	s.srv = srv
 	return s
-}
-
-func mustCert(cfg *config.Config) *tls.Certificate {
-	cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
-	if err != nil {
-		panic(fmt.Sprintf("tls cert: %v", err))
-	}
-	return &cert
 }
 
 func (s *Server) Serve(ln net.Listener) error {
@@ -325,7 +318,7 @@ func NewSubmission(cfg *config.Config, deps *ingest.Deps, auth *AuthAdapter) *Su
 	srv.ReadTimeout = 3 * time.Minute
 	srv.WriteTimeout = 3 * time.Minute
 	if cfg.TLSEnabled {
-		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{*mustCert(cfg)}}
+		srv.TLSConfig = tlsmgr.For(cfg.TLSCertFile, cfg.TLSKeyFile).TLSConfig()
 	}
 	s.srv = srv
 	return s
