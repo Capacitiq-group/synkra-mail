@@ -883,16 +883,23 @@ func (t *SMTPTransport) connect(ctx context.Context, host, helo string, verify b
 	if _, _, perr := net.SplitHostPort(host); perr != nil {
 		addr = host + ":25"
 	}
+	var vetted net.IP
 	if !t.SkipEgressFilter && t.HostPort == "" {
-		if err := egressAllowed(ctx, host); err != nil {
-			return nil, nil, err
+		v, verr := egressVetted(ctx, host)
+		if verr != nil {
+			return nil, nil, verr
 		}
+		vetted = v
 	}
 	dialer := &net.Dialer{Timeout: d}
 	if t.SourceIP != "" {
 		if src := net.ParseIP(t.SourceIP); src != nil {
 			dialer.LocalAddr = &net.TCPAddr{IP: src}
 		}
+	}
+	if vetted != nil {
+		// Fix-list item 12: dial the vetted IP — never re-resolve.
+		addr = net.JoinHostPort(vetted.String(), portOf(addr))
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -951,30 +958,61 @@ func (t *SMTPTransport) connect(ctx context.Context, host, helo string, verify b
 // egressAllowed refuses MX hosts that resolve into private, loopback,
 // link-local or otherwise non-routable space. It also blocks a hostname whose
 // first lookup fails transiently (fail closed: we cannot verify where it goes).
-func egressAllowed(ctx context.Context, host string) error {
+// egressVetted (fix-list item 12): resolves the host, refuses private /
+// loopback / non-public address space, and returns the vetted IP so the
+// dial connects to THAT IP. The old resolve-then-dial-again let a DNS
+// rebinding answer the check with a public IP and the dial with 127.0.0.1.
+func egressVetted(ctx context.Context, host string) (net.IP, error) {
 	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	resolver := &net.Resolver{}
 	addrs, err := resolver.LookupIPAddr(hctx, host)
 	if err != nil {
-		return fmt.Errorf("4.4.3 cannot resolve %s for egress check: %w", host, err)
+		return nil, fmt.Errorf("4.4.3 cannot resolve %s for egress check: %w", host, err)
 	}
+	var vetted net.IP
 	for _, ia := range addrs {
 		ip := ia.IP
 		if !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
-			return fmt.Errorf("5.7.1 refusing to deliver to non-public address space (%s)", ip)
+			return nil, fmt.Errorf("5.7.1 refusing to deliver to non-public address space (%s)", ip)
 		}
-	}
-	// Carrier-grade NAT (100.64/10) and benchmark space (198.18/15) are not
-	// IsPrivate() but are still not public destinations.
-	for _, ia := range addrs {
 		if v4 := ia.IP.To4(); v4 != nil {
+			// Carrier-grade NAT (100.64/10) and benchmark space (198.18/15)
+			// are not IsPrivate() but are still not public destinations.
 			if v4[0] == 100 || (v4[0] == 198 && v4[1] == 18) || v4[0] == 0 {
-				return fmt.Errorf("5.7.1 refusing to deliver to non-public address space (%s)", ia.IP)
+				return nil, fmt.Errorf("5.7.1 refusing to deliver to non-public address space (%s)", ia.IP)
 			}
 		}
+		if vetted == nil {
+			vetted = ip
+		}
 	}
-	return nil
+	if vetted == nil {
+		return nil, fmt.Errorf("4.4.3 no usable address for %s", host)
+	}
+	return vetted, nil
+}
+
+// egressAllowed keeps the old signature for callers that only need the
+// verdict.
+func egressAllowed(ctx context.Context, host string) error {
+	_, err := egressVetted(ctx, host)
+	return err
+}
+
+// vettedDialContext (fix-list item 13): the transport-level dialer used by
+// webhooks — resolves, vetts and dials the vetted IP per connection, so an
+// SSRF in a webhook URL cannot reach internal space and cannot rebind.
+func vettedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("bad address %q", addr)
+	}
+	ip, err := egressVetted(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 }
 
 // ehlo greets (falling back to HELO for ancient servers) and returns the
@@ -1077,4 +1115,27 @@ func postWebhook(ctx context.Context, url, secret string, body []byte) (bool, st
 	return false, "http " + resp.Status
 }
 
-var webhookClient = &http.Client{Timeout: 10 * time.Second}
+// webhookClient (fix-list item 13): egress-filtered, no redirects. The old
+// client followed redirects (an open redirect turned a vetted URL into an
+// internal one), accepted any https URL, and the creation prefix check let
+// http://localhost.evil.com through as "loopback". Now every connection is
+// dialed through vettedDialContext and redirects are refused.
+var webhookClient = &http.Client{
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		DialContext:           vettedDialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		DisableKeepAlives:     true,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// portOf returns the port of a host:port pair (default 25).
+func portOf(addr string) string {
+	if _, port, err := net.SplitHostPort(addr); err == nil {
+		return port
+	}
+	return "25"
+}

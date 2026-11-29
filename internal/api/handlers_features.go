@@ -4,6 +4,7 @@
 package api
 
 import (
+	"net/url"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -441,9 +442,14 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		URL    string   `json:"url"`
 		Events []string `json:"events"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil || len(req.URL) < 8 ||
-		(!startsWith(req.URL, "https://") && !startsWith(req.URL, "http://127.0.0.1") && !startsWith(req.URL, "http://localhost")) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "an https webhook url is required (http only for loopback testing)")
+	// Fix-list item 13: the URL is parsed properly — the old prefix check
+	// accepted http://localhost.evil.com as loopback. https only; http is
+	// accepted exclusively for an exact loopback host and never in prod (the
+	// delivery transport egress-filters every dial regardless).
+	u, perr := url.Parse(req.URL)
+	loopback := perr == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")
+	if err := json.Unmarshal(body, &req); err != nil || perr != nil || (u.Scheme != "https" && !(loopback && u.Scheme == "http" && authFrom(r.Context()) != nil && authFrom(r.Context()).Org != nil && s.Cfg.Env != "prod")) || (authFrom(r.Context()) != nil && s.Cfg.Env == "prod" && u.Scheme != "https") {
+		writeError(w, http.StatusBadRequest, "invalid_request", "an https webhook url is required (plain http only for exact loopback hosts outside prod)")
 		return
 	}
 	if len(req.Events) == 0 {
