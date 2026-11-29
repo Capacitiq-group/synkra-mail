@@ -517,5 +517,4 @@ func (d *Deps) deliverOne(ctx context.Context, qd *ingest.Deps, c *imapclient.Cl
 	})
 }
 
-
 func strPtr(s string) *string { return &s }

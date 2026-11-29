@@ -30,8 +30,8 @@ type Config struct {
 	// Reporting-MTA and the Message-ID domain, all in one knob. It must be a
 	// resolvable A/AAAA with matching PTR (FCrDNS) — the sending VPS's mail name.
 	Hostname string
-	NS1Host          string // authoritative NS host (fix-list item 10)
-	NS2Host          string
+	NS1Host  string // authoritative NS host (fix-list item 10)
+	NS2Host  string
 
 	TrackingSecret string // HMAC secret shared between mail core and the tracker (rotatable)
 

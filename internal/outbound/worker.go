@@ -4,7 +4,6 @@
 package outbound
 
 import (
-	"os"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -18,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -1135,9 +1135,9 @@ func postWebhook(ctx context.Context, url, secret string, body []byte) (bool, st
 var webhookClient = &http.Client{
 	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
-		DialContext:           vettedDialContext,
-		TLSHandshakeTimeout:   5 * time.Second,
-		DisableKeepAlives:     true,
+		DialContext:         vettedDialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+		DisableKeepAlives:   true,
 	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse

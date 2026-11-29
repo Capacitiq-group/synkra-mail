@@ -8,13 +8,13 @@ package migrator
 // job is reclaimable through the heartbeat lease.
 
 import (
-	"os"
 	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 

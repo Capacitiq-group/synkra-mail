@@ -5,9 +5,9 @@
 package janitor
 
 import (
-	"net"
 	"context"
 	"log"
+	"net"
 	"time"
 
 	"github.com/google/uuid"

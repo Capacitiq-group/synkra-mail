@@ -245,7 +245,7 @@ func TestAXFRStreamsAcrossMessages(t *testing.T) {
 	z := testZone()
 	for i := 0; i < 1200; i++ { // ~1200 RRs → well past one 64 KiB message
 		z.Records = append(z.Records, Record{
-			Name: "host" + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)) + string(rune('a'+(i/676)%26)) + string(rune('0'+i%10)),
+			Name:   "host" + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)) + string(rune('a'+(i/676)%26)) + string(rune('0'+i%10)),
 			RRType: "TXT", RData: "pad-" + strings.Repeat("x", 60), TTL: 300,
 		})
 	}

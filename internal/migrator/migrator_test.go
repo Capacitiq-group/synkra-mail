@@ -30,10 +30,10 @@ func TestUnsealSourceReadsSealedField(t *testing.T) {
 	// Exactly what handleCreateMigration persists: password_sealed set,
 	// plaintext password deleted.
 	row := map[string]any{
-		"host":           "mail.old.example",
-		"port":           993,
-		"security":       "tls",
-		"username":       "jane@old.example",
+		"host":            "mail.old.example",
+		"port":            993,
+		"security":        "tls",
+		"username":        "jane@old.example",
 		"password_sealed": sealed,
 	}
 	raw, _ := json.Marshal(row)
@@ -61,10 +61,10 @@ func TestUnsealSourceMissingPassword(t *testing.T) {
 // with a generic error, and the dial goes to the vetted IP.
 func TestVettedAddrRefuses(t *testing.T) {
 	cases := []SourceConfig{
-		{Host: "127.0.0.1", Port: 993, Security: "tls"},       // loopback
-		{Host: "10.1.2.3", Port: 993, Security: "tls"},        // private v4 literal
-		{Host: "192.168.5.5", Port: 993, Security: "tls"},     // private
-		{Host: "mail.old.example", Port: 8080, Security: "tls"},   // non-IMAP port
+		{Host: "127.0.0.1", Port: 993, Security: "tls"},             // loopback
+		{Host: "10.1.2.3", Port: 993, Security: "tls"},              // private v4 literal
+		{Host: "192.168.5.5", Port: 993, Security: "tls"},           // private
+		{Host: "mail.old.example", Port: 8080, Security: "tls"},     // non-IMAP port
 		{Host: "mail.old.example", Port: 585, Security: "starttls"}, // non-IMAP port
 		{Host: "mail.old.example", Port: 143, Security: "none"},     // plaintext
 	}

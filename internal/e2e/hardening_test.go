@@ -3,14 +3,14 @@
 package e2e
 
 import (
-	"synkra.email/mail/internal/krypto"
-	"time"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+	"synkra.email/mail/internal/krypto"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 

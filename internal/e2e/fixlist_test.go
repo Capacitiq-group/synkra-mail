@@ -163,9 +163,15 @@ func TestRegistrarNameserversAndTrialGate(t *testing.T) {
 func TestPaystackWebhook(t *testing.T) {
 	s := boot(t)
 	// The shared stack booted without Paystack — point it at a test secret
-	// (the handlers read s.Cfg per request).
+	// (the handlers read s.Cfg per request). Restored on cleanup so other
+	// tests see the unconfigured state again.
+	prevSecret, prevBase := s.cfg.Paystack.SecretKey, s.cfg.PublicBaseURL
 	s.cfg.Paystack.SecretKey = "whsec-test"
 	s.cfg.PublicBaseURL = "https://mail.example"
+	t.Cleanup(func() {
+		s.cfg.Paystack.SecretKey = prevSecret
+		s.cfg.PublicBaseURL = prevBase
+	})
 	_, _, login, pw := s.provisionTenant(t, "pswebhook")
 	token := s.login(t, login, pw)
 	H := map[string]string{"Content-Type": "application/json"}

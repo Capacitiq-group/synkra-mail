@@ -533,8 +533,8 @@ func dnsblHit(ctx context.Context, ip net.IP) string {
 // per-IP concurrent MX connections (the global cap already exists —
 // limitConns; this adds the per-source fairness cap).
 var (
-	perIPMu     sync.Mutex
-	perIPConns  = map[string]int{}
+	perIPMu    sync.Mutex
+	perIPConns = map[string]int{}
 )
 
 const maxConnsPerIP = 20

@@ -7,7 +7,6 @@
 package e2e
 
 import (
-	"os"
 	"bytes"
 	"context"
 	"database/sql"
@@ -15,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"

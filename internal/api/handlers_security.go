@@ -62,7 +62,7 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	ac := authFrom(r.Context())
 	var req struct {
 		Password string `json:"password"`
-	TOTPCode string `json:"totp_code"`
+		TOTPCode string `json:"totp_code"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "password required")
