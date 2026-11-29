@@ -16,6 +16,10 @@
 package migrator
 
 import (
+	"time"
+
+	"net"
+
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -23,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -72,28 +77,85 @@ func UnsealSource(raw json.RawMessage, kmsKey []byte) (*SourceConfig, error) {
 	return &s, nil
 }
 
-// dial opens the IMAP connection with the configured security mode.
-func dial(ctx context.Context, s *SourceConfig) (*imapclient.Client, error) {
-	if s.Security != "none" && s.Security != "starttls" && s.Security != "tls" {
-		return nil, fmt.Errorf("unsupported security %q", s.Security)
+// ErrSourceUnreachable is the generic user-facing failure for migration
+// dials (fix-list item 7): detailed dial errors turned the probe and worker
+// into a port scanner that also leaked internal network state.
+var ErrSourceUnreachable = errors.New("the migration source could not be reached (check the host, port and security settings)")
+
+// vettedAddr (fix-list item 7): resolve the source host, refuse private /
+// loopback / non-public address space, restrict the port to the IMAP pair,
+// and return the vetted IP:port — the dial then connects to that IP instead
+// of re-resolving the hostname (a DNS-rebinding door, item 12).
+func vettedAddr(ctx context.Context, s *SourceConfig) (string, error) {
+	switch s.Security {
+	case "tls":
+		if s.Port != 993 {
+			return "", ErrSourceUnreachable
+		}
+	case "starttls":
+		if s.Port != 143 {
+			return "", ErrSourceUnreachable
+		}
+	default:
+		// security:"none" means plaintext credentials to a public host —
+		// refused outright; migration sources must encrypt.
+		return "", ErrSourceUnreachable
 	}
-	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
+	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	addrs, err := (&net.Resolver{}).LookupIPAddr(hctx, s.Host)
+	if err != nil {
+		log.Printf("[migrator] source %s lookup failed: %v", s.Host, err)
+		return "", ErrSourceUnreachable
+	}
+	var vetted string
+	for _, ia := range addrs {
+		ip := ia.IP
+		if !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			log.Printf("[migrator] source %s resolves into non-public space (%s)", s.Host, ip)
+			return "", ErrSourceUnreachable
+		}
+		if v4 := ip.To4(); v4 != nil && (v4[0] == 100 || (v4[0] == 198 && v4[1] == 18) || v4[0] == 0) {
+			log.Printf("[migrator] source %s resolves into non-public space (%s)", s.Host, ip)
+			return "", ErrSourceUnreachable
+		}
+		if vetted == "" {
+			vetted = net.JoinHostPort(ip.String(), strconv.Itoa(s.Port))
+		}
+	}
+	if vetted == "" {
+		return "", ErrSourceUnreachable
+	}
+	return vetted, nil
+}
+
+// dialHook is overridable in tests (the egress filter rightly refuses
+// loopback, so the worker-path test injects a fake source).
+var dialHook = dial
+
+// dial opens the IMAP connection with the configured security mode, through
+// the vetted IP (fix-list item 7).
+func dial(ctx context.Context, s *SourceConfig) (*imapclient.Client, error) {
+	addr, err := vettedAddr(ctx, s)
+	if err != nil {
+		return nil, err
+	}
 	opts := &imapclient.Options{}
 	if s.Security == "tls" {
 		opts.TLSConfig = &tls.Config{ServerName: s.Host}
-		c, err := imapclient.DialTLS(addr, opts)
-		if err != nil {
-			return nil, fmt.Errorf("dial tls: %w", err)
+		c, derr := imapclient.DialTLS(addr, opts)
+		if derr != nil {
+			log.Printf("[migrator] dial %s (%s): %v", s.Host, addr, derr)
+			return nil, ErrSourceUnreachable
 		}
 		return c, nil
 	}
-	if s.Security == "starttls" {
-		opts.TLSConfig = &tls.Config{ServerName: s.Host}
-		return imapclient.DialStartTLS(addr, opts)
-	}
-	c, err := imapclient.DialInsecure(addr, opts)
-	if err != nil {
-		return nil, fmt.Errorf("dial: %w", err)
+	// starttls (the only remaining mode after the none-refusal).
+	opts.TLSConfig = &tls.Config{ServerName: s.Host}
+	c, derr := imapclient.DialStartTLS(addr, opts)
+	if derr != nil {
+		log.Printf("[migrator] dial %s (%s): %v", s.Host, addr, derr)
+		return nil, ErrSourceUnreachable
 	}
 	return c, nil
 }
@@ -108,7 +170,7 @@ type SourceFolder struct {
 }
 
 func ProbeSource(ctx context.Context, s *SourceConfig) ([]SourceFolder, error) {
-	c, err := dial(ctx, s)
+	c, err := dialHook(ctx, s)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +269,7 @@ func lower(b byte) byte {
 // InventoryJob connects, enumerates source messages and stamps migration_item
 // rows + the folder map + the total. Runs when the job first starts.
 func (d *Deps) InventoryJob(ctx context.Context, job *store.MigrationJob, src *SourceConfig) error {
-	c, err := dial(ctx, src)
+	c, err := dialHook(ctx, src)
 	if err != nil {
 		return err
 	}
@@ -304,7 +366,7 @@ func (d *Deps) ProcessJob(ctx context.Context, job *store.MigrationJob) (finishe
 		return false, nil // next cycle processes items
 	}
 
-	c, err := dial(ctx, src)
+	c, err := dialHook(ctx, src)
 	if err != nil {
 		return false, nil // leave the job claimed; retried next tick
 	}
