@@ -158,7 +158,10 @@ func RouteAddress(ctx context.Context, q Querier, domain, local string) (*model.
 	if err != nil {
 		return nil, nil, err // includes ErrNotFound → 554 not-hosted
 	}
-	if d.Status != "verified" {
+	// 'reverify' keeps receiving mail: the annual ownership re-check must
+	// not take a healthy domain offline during its grace window (fix-list
+	// item 1). 'disabled' still routes nothing.
+	if d.Status != "verified" && d.Status != "reverify" {
 		return nil, nil, fmt.Errorf("domain %s not active: %w", domain, ErrNotFound)
 	}
 	row := q.QueryRow(ctx, `select id, org_id, domain_id, mailbox_id, local, kind, coalesce(forward_target,''), is_primary, allow_send_as, created_at

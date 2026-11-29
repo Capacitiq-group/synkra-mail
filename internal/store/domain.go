@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -183,7 +184,8 @@ func scanDomain(row pgx.Row) (*model.Domain, error) {
 
 func VerifyDomain(ctx context.Context, tx pgx.Tx, domainID uuid.UUID) error {
 	ct, err := tx.Exec(ctx, `update mail.domain set status='verified', verified_at=now(),
-		reverify_due_at = now() + interval '365 days', expires_at=null, updated_at=now() where id=$1`, domainID)
+		reverify_due_at = now() + interval '365 days', reverify_started_at=null,
+		expires_at=null, updated_at=now() where id=$1`, domainID)
 	if err != nil {
 		return err
 	}
@@ -258,10 +260,10 @@ func ReleaseExpiredDomains(ctx context.Context, q Querier, now time.Time) ([]str
 // working during the grace window; the janitor alerts and, after a further
 // grace, the domain is disabled.
 func FlagDomainsForReverify(ctx context.Context, q Querier, now time.Time) ([]string, error) {
-	rows, err := q.Query(ctx, `update mail.domain set status='reverify', updated_at=now()
+	rows, err := q.Query(ctx, `update mail.domain set status='reverify', reverify_started_at=$2, updated_at=now()
 		where status='verified' and is_platform=false and verified_at is not null
 		  and (reverify_due_at is null or reverify_due_at < $1)
-		returning name`, now)
+		returning name`, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -339,4 +341,99 @@ func optTimePtr(t *time.Time) any {
 		return nil
 	}
 	return *t
+}
+
+// ReverifyDomains (fix-list item 1) attempts the automatic DNS ownership
+// re-check for every domain in the 'reverify' state: if the ownership token
+// is still published as a TXT record, the domain returns to 'verified'
+// without human action. lookup is injectable for tests; the janitor passes a
+// real TXT resolver. Lookup failures for one domain never abort the sweep.
+func ReverifyDomains(ctx context.Context, q Querier, now time.Time, lookup func(ctx context.Context, domain string) ([]string, error)) ([]string, error) {
+	rows, err := q.Query(ctx, `select id, name, ownership_token from mail.domain
+		where status='reverify' and org_id is not null and coalesce(ownership_token,'')<>''`)
+	if err != nil {
+		return nil, err
+	}
+	type cand struct {
+		id    uuid.UUID
+		name  string
+		token string
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.id, &c.name, &c.token); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		cands = append(cands, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, c := range cands {
+		txts, lerr := lookup(ctx, c.name)
+		if lerr != nil {
+			continue // unresolvable this sweep — stays in reverify
+		}
+		ok := false
+		for _, t := range txts {
+			if strings.TrimSpace(t) == c.token {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		if _, err := q.Exec(ctx, `update mail.domain set status='verified', verified_at=$2,
+			reverify_due_at=$3, reverify_started_at=null, updated_at=$2 where id=$1`,
+			c.id, now, now.Add(365*24*time.Hour)); err != nil {
+			return out, err
+		}
+		out = append(out, c.name)
+	}
+	return out, nil
+}
+
+// DisableStaleReverifyDomains (fix-list item 1): a 'reverify' domain that
+// did not re-confirm within the grace window is disabled. The grace counts
+// from reverify_started_at — NOT from verified_at, which for any year-old
+// domain is already past every cutoff.
+func DisableStaleReverifyDomains(ctx context.Context, q Querier, cutoff time.Time) ([]string, error) {
+	rows, err := q.Query(ctx, `update mail.domain set status='disabled', updated_at=now()
+		where status='reverify' and reverify_started_at is not null and reverify_started_at < $1
+		returning name`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+// InsertDomainRateEvent (fix-list item 1) records an owner-visible alert for
+// a domain event. The old inline janitor SQL used the generated uuid for
+// both the event id and the `name=$1` match, so no row was ever created.
+func InsertDomainRateEvent(ctx context.Context, q Querier, eventID uuid.UUID, domainName, kind, note string) error {
+	detail, _ := json.Marshal(map[string]string{"note": note, "domain": domainName})
+	// One alert per (org, kind) per day: the janitor runs hourly and must
+	// not bury the owner in repeats (rate_event has no unique key, so the
+	// window is enforced here).
+	_, err := q.Exec(ctx, `insert into mail.rate_event (id, org_id, kind, detail)
+		select $1, d.org_id, $2, $3::jsonb from mail.domain d
+		where d.name=$4 and d.org_id is not null
+		  and not exists (select 1 from mail.rate_event r
+		                  where r.org_id = d.org_id and r.kind = $2 and r.created_at > $5)`,
+		eventID, kind, string(detail), domainName, time.Now().Add(-24*time.Hour))
+	return err
 }
