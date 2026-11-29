@@ -358,10 +358,14 @@ func (s *subSession) Auth(mech string) (sasl.Server, error) {
 
 func (s *subSession) AuthPlain(username, password string) error {
 	// Source IP for the failed-attempt lockout (register §1.6).
+	// Fix-list item 17: RemoteAddr().String() is ip:port — the throttle's
+	// per-IP gate never tripped because every attempt had a unique "IP".
 	ip := ""
 	if s.conn != nil {
 		if nc := s.conn.Conn(); nc != nil {
-			ip = nc.RemoteAddr().String()
+			if ta, ok := nc.RemoteAddr().(*net.TCPAddr); ok {
+				ip = ta.IP.String()
+			}
 		}
 	}
 	userID, orgID, err := s.srv.Auth.AuthenticateAppPassword(context.Background(), username, password, ip)

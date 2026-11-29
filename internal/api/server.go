@@ -59,6 +59,7 @@ func (s *Server) Routes() http.Handler {
 			r.Post("/me/mfa/enrol", s.handleMFAEnrol)
 			r.Post("/me/mfa/activate", s.handleMFAActivate)
 			r.Post("/me/mfa/disable", s.handleMFADisable)
+			r.Post("/me/mfa/recovery-codes", s.handleRecoveryCodes)
 			r.Get("/me/sessions", s.handleListSessions)
 			r.Post("/me/sessions/{id}/revoke", s.handleRevokeSession)
 			r.Post("/me/verify-email", s.handleRequestEmailVerification)
@@ -204,7 +205,9 @@ func (s *Server) Routes() http.Handler {
 			// grant mailbox access, wire exfil webhooks or flip tracking.
 			// Each route is registered exactly once, behind the guard.
 			r.Group(func(r chi.Router) {
-				r.Use(s.requireNotImpersonating)
+				// Fix-list item 16: API keys are scoped — these credential-
+				// and money-adjacent mutations require a "write" scope.
+				r.Use(s.requireNotImpersonating, s.requireKeyScope("write"))
 				r.Post("/users/invite", s.handleCreateUser)
 				r.Post("/org/webhooks", s.handleCreateWebhook)
 				r.Put("/org/tracking", s.handleSetTracking)
@@ -351,6 +354,14 @@ func (s *Server) requireStaff(next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "forbidden", "staff only")
 			return
 		}
+		// Fix-list item 16: staff sessions must come from an MFA login. A
+		// staff account without TOTP enrolled cannot open the admin surface.
+		if !ac.User.TotpEnabled {
+			writeErrorHint(w, http.StatusForbidden, "mfa_required",
+				"Staff accounts require multi-factor authentication",
+				"enrol at POST /me/mfa/enrol, activate, then retry")
+			return
+		}
 		// Staff actions must be attributed to a real staff login (audit item 3):
 		// an impersonation session acts as the TARGET user (never staff, but
 		// the attribution would still be wrong), and API keys are machine
@@ -361,6 +372,22 @@ func (s *Server) requireStaff(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxAuth, ac)))
 	})
+}
+
+// requireKeyScope (fix-list item 16): mutating routes need the scope for
+// api-key sessions; user sessions are unscoped and always pass.
+func (s *Server) requireKeyScope(scope string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ac := authFrom(r.Context()); ac != nil && !ac.HasScope(scope) {
+				writeErrorHint(w, http.StatusForbidden, "scope_required",
+					"This API key's scope does not permit this action",
+					"create a scoped key with the write scope for mutations")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // requireOrgAdmin (fix-list item 9): registrar routes need owner/admin.

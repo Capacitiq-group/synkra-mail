@@ -6,14 +6,17 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
-	"context"
 	"encoding/json"
 	"github.com/google/uuid"
 	"net/http"
+	"strings"
+	"synkra.email/mail/internal/krypto"
 	"testing"
+	"time"
 
 	"synkra.email/mail/internal/ids"
 )
@@ -87,7 +90,7 @@ func TestRegistrarRoutesRefuseImpersonation(t *testing.T) {
 	domID := body["domain_id"].(string)
 
 	staff := s.staffUser(t)
-	adminToken := s.login(t, staff.Email, "StaffPass123!")
+	adminToken := s.staffLogin(t, staff.Email)
 	st, body, _ = s.apiReq(t, "POST", "/api/v1/admin/orgs/"+ids.Format(ids.Org, org.ID)+"/impersonate", adminToken,
 		map[string]string{"user_id": ids.Format(ids.User, user.ID), "reason": "registrar guard test"}, nil)
 	if st != http.StatusOK {
@@ -304,4 +307,130 @@ func TestOwnerResumeCannotLiftStaffPause(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("owner resume of bounce pause: %d, want 200", st)
 	}
+}
+
+// Fix-list item 16: MFA hardening — replay guard, recovery codes,
+// password+code disable, staff MFA, scoped+expiring API keys.
+func TestMFAHardening(t *testing.T) {
+	s := boot(t)
+	_, _, login, pw := s.provisionTenant(t, "mfafix")
+	H := map[string]string{"Content-Type": "application/json"}
+	token := s.login(t, login, pw)
+
+	// Enrol + activate.
+	st, body, _ := s.apiReq(t, "POST", "/api/v1/me/mfa/enrol", token, nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("enrol: %d %v", st, body)
+	}
+	secret, _ := body["secret"].(string)
+	codeNow, _ := krypto.TOTPCode(secret, time.Now())
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/me/mfa/activate", token, map[string]any{"code": codeNow}, H)
+	if st != http.StatusOK {
+		t.Fatalf("activate: %d", st)
+	}
+
+	// Login with the code, then again with the SAME code — the replay is
+	// refused even though both happen inside the same 30s window.
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/auth/login", "", map[string]string{"email": login, "password": pw, "totp_code": codeNow}, nil)
+	if st != http.StatusOK {
+		t.Fatalf("login with code: %d %v", st, body)
+	}
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/auth/login", "", map[string]string{"email": login, "password": pw, "totp_code": codeNow}, nil)
+	if st != http.StatusUnauthorized {
+		t.Fatalf("replayed TOTP accepted: %d %v", st, body)
+	}
+
+	// Disable needs password AND code: password alone is refused.
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/me/mfa/disable", token, map[string]any{"password": pw}, H)
+	if st == http.StatusOK {
+		t.Fatalf("disable without code must be refused: %d %v", st, body)
+	}
+	codeNow2, _ := krypto.TOTPCode(secret, time.Now())
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/me/mfa/disable", token, map[string]any{"password": pw, "totp_code": codeNow2}, H)
+	if st != http.StatusOK {
+		t.Fatalf("disable with code: %d", st)
+	}
+
+	// Re-enrol and exercise recovery codes.
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/me/mfa/enrol", token, nil, nil)
+	secret, _ = body["secret"].(string)
+	codeNow3, _ := krypto.TOTPCode(secret, time.Now())
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/me/mfa/activate", token, map[string]any{"code": codeNow3}, H)
+	if st != http.StatusOK {
+		t.Fatalf("re-activate: %d", st)
+	}
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/me/mfa/recovery-codes", token, map[string]any{"password": pw}, H)
+	if st != http.StatusOK {
+		t.Fatalf("recovery codes: %d %v", st, body)
+	}
+	codes := body["codes"].([]any)
+	if len(codes) != 10 {
+		t.Fatalf("recovery codes = %d, want 10", len(codes))
+	}
+	rc := codes[0].(string)
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/auth/login", "", map[string]string{"email": login, "password": pw, "totp_code": rc}, nil)
+	if st != http.StatusOK {
+		t.Fatalf("login with recovery code: %d", st)
+	}
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/auth/login", "", map[string]string{"email": login, "password": pw, "totp_code": rc}, nil)
+	if st != http.StatusUnauthorized {
+		t.Fatalf("recovery code reuse accepted: %d", st)
+	}
+}
+
+func TestAPIKeyScopeAndExpiry(t *testing.T) {
+	s := boot(t)
+	_, _, login, pw := s.provisionTenant(t, "apikeyscope")
+	token := s.login(t, login, pw)
+	H := map[string]string{"Content-Type": "application/json"}
+
+	// Default expiry ~180 days; default scope read.
+	st, body, _ := s.apiReq(t, "POST", "/api/v1/org/api-keys", token, map[string]any{"name": "ci"}, H)
+	if st != http.StatusCreated {
+		t.Fatalf("create key: %d %v", st, body)
+	}
+	rawKey, _ := body["token"].(string)
+	keyID, _ := body["id"].(string)
+	if rawKey == "" {
+		t.Fatalf("key missing: %v", body)
+	}
+	ctx := context.Background()
+	var expires *time.Time
+	if err := s.st.Pool.QueryRow(ctx, `select expires_at from mail.api_key where id=$1`, parseUUID(t, keyID)).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	if expires == nil || time.Until(*expires) < 170*24*time.Hour || time.Until(*expires) > 190*24*time.Hour {
+		t.Fatalf("api key expiry = %v, want ~180 days", expires)
+	}
+
+	// A read-scope key cannot invite users.
+	readAuth := map[string]string{"Authorization": "Bearer " + rawKey}
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/users/invite", rawKey, map[string]any{
+		"email": "scoped@example", "display_name": "S", "password": "Whatever!1",
+	}, readAuth)
+	if st != http.StatusForbidden {
+		t.Fatalf("read-scope key invite: %d %v, want 403 scope_required", st, body)
+	}
+
+	// A write-scope key can.
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/org/api-keys", token, map[string]any{"name": "ci-write", "scopes": "write"}, H)
+	if st != http.StatusCreated {
+		t.Fatalf("create write key: %d %v", st, body)
+	}
+	writeKey, _ := body["token"].(string)
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/users/invite", writeKey, map[string]any{
+		"email": "scoped2@example", "display_name": "S", "password": "Whatever!1",
+	}, map[string]string{"Authorization": "Bearer " + writeKey, "Content-Type": "application/json"})
+	if st != http.StatusCreated {
+		t.Fatalf("write-scope key invite: %d", st)
+	}
+}
+
+func parseUUID(t *testing.T, typed string) uuid.UUID {
+	t.Helper()
+	uid, err := uuid.Parse(strings.TrimPrefix(typed, "key_"))
+	if err != nil {
+		t.Fatalf("uuid: %v", err)
+	}
+	return uid
 }

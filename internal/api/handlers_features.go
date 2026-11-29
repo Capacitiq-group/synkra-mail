@@ -569,18 +569,26 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name    string `json:"name"`
 		Expires string `json:"expires_in_days"`
+		Scopes  string `json:"scopes"` // read | write (fix-list item 16)
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.Name == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "name required")
 		return
 	}
-	ttl := time.Duration(0)
+	if req.Scopes != "read" && req.Scopes != "write" {
+		req.Scopes = "read"
+	}
+	ttl := 180 * 24 * time.Hour // fix-list item 16: API keys default to a 180-day expiry
 	if days := parseInt(req.Expires); days > 0 {
 		ttl = time.Duration(days) * 24 * time.Hour
 	}
 	token, k, err := s.Auth.CreateAPIKey(r.Context(), ac, req.Name, ttl)
 	if err != nil {
 		mapError(w, err)
+		return
+	}
+	if _, uerr := s.Store.Pool.Exec(r.Context(), `update mail.api_key set scopes=$2 where id=$1`, k.ID, req.Scopes); uerr != nil {
+		mapError(w, uerr)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{

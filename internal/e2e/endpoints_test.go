@@ -45,7 +45,7 @@ func TestEndImpersonationEndpoint(t *testing.T) {
 	s := boot(t)
 	staff := s.staffUser(t)
 	_, user, _, _ := s.provisionTenant(t, "endimp")
-	orgToken := s.login(t, staff.Email, "StaffPass123!")
+	orgToken := s.staffLogin(t, staff.Email)
 	st, body, _ := s.apiReq(t, "POST", "/api/v1/admin/orgs/"+ids.Format(ids.Org, user.OrgID)+"/impersonate", orgToken,
 		map[string]string{"user_id": ids.Format(ids.User, user.ID), "reason": "e2e end test"}, nil)
 	if st != http.StatusOK {
@@ -88,7 +88,7 @@ func TestResumeMailboxAfterPause(t *testing.T) {
 	if st != http.StatusForbidden || errCode(body) != "mailbox_paused" {
 		t.Fatalf("paused mailbox send: status=%d body=%v", st, body)
 	}
-	staffTok := s.login(t, staff.Email, "StaffPass123!")
+	staffTok := s.staffLogin(t, staff.Email)
 	st, body, _ = s.apiReq(t, "POST", "/api/v1/admin/mailboxes/"+ids.Format(ids.Mailbox, mb.ID)+"/resume", staffTok,
 		map[string]string{"reason": "e2e resume"}, nil)
 	if st != http.StatusOK {
@@ -112,7 +112,7 @@ func TestSuppressionListEndpoint(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("suppress: %v", err)
 	}
-	staffTok := s.login(t, staff.Email, "StaffPass123!")
+	staffTok := s.staffLogin(t, staff.Email)
 	st, body, _ := s.apiReq(t, "GET", "/api/v1/admin/suppression?org_id="+ids.Format(ids.Org, org.ID), staffTok, nil, nil)
 	if st != http.StatusOK {
 		t.Fatalf("scoped list: status=%d body=%v", st, body)
@@ -341,7 +341,7 @@ func TestQuarantineListRelease(t *testing.T) {
 func TestDeclineOrgAndReviewFilter(t *testing.T) {
 	s := boot(t)
 	staff := s.staffUser(t)
-	staffTok := s.login(t, staff.Email, "StaffPass123!")
+	staffTok := s.staffLogin(t, staff.Email)
 	st, body, _ := s.apiReq(t, "POST", "/api/v1/admin/orgs", staffTok,
 		map[string]string{"name": "DeclineMe", "owner_email": "owner-decline@" + s.cfg.PlatformDomain,
 			"owner_name": "D", "password": "Passw0rd-decline"}, nil)
@@ -392,7 +392,7 @@ func TestAdminQueueShapes(t *testing.T) {
 	s := boot(t)
 	staff := s.staffUser(t)
 	org, _, _, _ := s.provisionTenant(t, "qshape")
-	staffTok := s.login(t, staff.Email, "StaffPass123!")
+	staffTok := s.staffLogin(t, staff.Email)
 	st, body, _ := s.apiReq(t, "GET", "/api/v1/admin/queue", staffTok, nil, nil)
 	if st != http.StatusOK {
 		if _, ok := body["queue_depth"]; !ok {

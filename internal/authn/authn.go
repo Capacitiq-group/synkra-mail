@@ -47,6 +47,20 @@ type AuthContext struct {
 	User    *model.User
 	Org     *model.Org
 	Session *model.Session
+	Scopes  []string // api-key sessions: the key's scopes ("read", "write")
+}
+
+// HasScope: api-key contexts carry scopes; user sessions are unscoped.
+func (a *AuthContext) HasScope(scope string) bool {
+	if a.Session == nil || a.Session.Kind != "api_key" {
+		return true
+	}
+	for _, s := range a.Scopes {
+		if s == scope || s == "write" {
+			return true
+		}
+	}
+	return false
 }
 
 // Impersonating reports whether this context is a staff impersonation session.
@@ -128,7 +142,22 @@ func (s *Service) Login(ctx context.Context, email, password, ip, userAgent, tot
 		if totpCode == "" {
 			return nil, "", ErrTOTPRequired
 		}
-		if !krypto.VerifyTOTP(secret, totpCode) {
+		// Fix-list item 16: a TOTP code is replay-safe — the same code is
+		// never accepted twice inside its 30-second window. The guard runs
+		// only when the code verifies as a TOTP (a recovery code is not a
+		// time-based code and must not trip the window check).
+		if krypto.VerifyTOTP(secret, totpCode) {
+			codeWindow := time.Now().Unix() / 30
+			if lastWindow, gerr := store.GetTOTPLastWindow(ctx, s.Store.Pool, u.ID); gerr == nil && lastWindow != nil && *lastWindow == codeWindow {
+				store.RecordLoginAttempt(ctx, s.Store.Pool, email, ip, false)
+				return nil, "", ErrTOTPInvalid
+			}
+			if serr := store.SetTOTPLastWindow(ctx, s.Store.Pool, u.ID, codeWindow); serr != nil {
+				return nil, "", serr
+			}
+		} else if !s.consumeRecoveryCode(ctx, u.ID, strings.TrimSpace(totpCode)) {
+			// Recovery-code fallback (fix-list item 16): single-use codes
+			// are accepted in the TOTP field when the authenticator is lost.
 			store.RecordLoginAttempt(ctx, s.Store.Pool, email, ip, false)
 			return nil, "", ErrTOTPInvalid
 		}
@@ -273,6 +302,10 @@ func (s *Service) AuthenticateAppPassword(ctx context.Context, username, secret,
 		return nil, nil, ErrInvalidCredentials
 	}
 	window := s.windowSeconds()
+	// Fix-list item 17: the per-account lockout is evaluated AFTER the
+	// password proof (before, one bad guess from anywhere locked a victim
+	// out of web, IMAP and SMTP at once — a lockout weapon). The per-IP
+	// gate stays ahead of the credential work (spray suppression).
 	ipFails, err := store.CountFailedLoginsByIP(ctx, s.Store.Pool, ip, window)
 	if err != nil {
 		return nil, nil, err
@@ -280,15 +313,12 @@ func (s *Service) AuthenticateAppPassword(ctx context.Context, username, secret,
 	if ip != "" && ipFails >= s.Cfg.HTTP.LoginIPMaxFails {
 		return nil, nil, ErrRateLimited
 	}
-	fails, err := store.CountFailedLoginsByEmail(ctx, s.Store.Pool, username, window)
+	prefix := secret[:4]
+	candidates, err := store.FindActiveAppPasswordByPrefix(ctx, s.Store.Pool, prefix)
 	if err != nil {
 		return nil, nil, err
 	}
-	if fails >= s.Cfg.HTTP.LoginMaxFails {
-		return nil, nil, ErrLocked
-	}
-	prefix := secret[:4]
-	candidates, err := store.FindActiveAppPasswordByPrefix(ctx, s.Store.Pool, prefix)
+	fails, err := store.CountFailedLoginsByEmail(ctx, s.Store.Pool, username, window)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -297,6 +327,11 @@ func (s *Service) AuthenticateAppPassword(ctx context.Context, username, secret,
 		u, err := store.GetUser(ctx, s.Store.Pool, ap.UserID)
 		if err != nil {
 			continue
+		}
+		// Per-account lockout only applies once the account actually
+		// matched (a wrong secret still reports the generic error).
+		if fails >= s.Cfg.HTTP.LoginMaxFails {
+			return nil, nil, ErrLocked
 		}
 		if u.Status != "active" {
 			continue
@@ -510,13 +545,22 @@ func (s *Service) ActivateTOTP(ctx context.Context, ac *AuthContext, code string
 	})
 }
 
-// DisableTOTP requires the account password (not just a live session).
-func (s *Service) DisableTOTP(ctx context.Context, ac *AuthContext, password string) error {
+// DisableTOTP requires the account password AND a current TOTP code
+// (fix-list item 16: a stolen password alone must not disarm MFA).
+func (s *Service) DisableTOTP(ctx context.Context, ac *AuthContext, password, totpCode string) error {
 	if !ac.CanChangeCredentials() {
 		return ErrCredentialChangeNotAllowed
 	}
 	if ac.User.PasswordHash == "" || krypto.VerifyPassword(ac.User.PasswordHash, password) != nil {
 		return ErrInvalidCredentials
+	}
+	sealed, serr := store.GetTOTPSealed(ctx, s.Store.Pool, ac.User.ID)
+	if serr != nil || sealed == "" {
+		return ErrMFANotEnrolled
+	}
+	secret, oerr := krypto.OpenSealedString(s.Cfg.KMSKeyBytes(), sealed)
+	if oerr != nil || !krypto.VerifyTOTP(secret, totpCode) {
+		return ErrTOTPInvalid
 	}
 	return s.Store.WithTx(ctx, func(tx store.Tx) error {
 		if err := store.ClearTOTP(ctx, tx, ac.User.ID); err != nil {
@@ -614,5 +658,48 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, token string) (*AuthCo
 		return store.TouchAPIKey(ctx, tx, k.ID)
 	})
 	return &AuthContext{User: u, Org: org,
-		Session: &model.Session{ID: uuid.New(), Kind: "api_key"}}, nil
+		Session: &model.Session{ID: uuid.New(), Kind: "api_key"},
+		Scopes:  strings.Split(k.Scopes, ",")}, nil
+}
+
+// consumeRecoveryCode (fix-list item 16): marks a single-use recovery code
+// used, if the hash matches an outstanding one.
+func (s *Service) consumeRecoveryCode(ctx context.Context, userID uuid.UUID, code string) bool {
+	if code == "" {
+		return false
+	}
+	ok := false
+	_ = s.Store.WithTx(ctx, func(tx store.Tx) error {
+		var err error
+		ok, err = store.ConsumeRecoveryCode(ctx, tx, userID, krypto.SHA256Hex(code))
+		return err
+	})
+	return ok
+}
+
+// GenerateRecoveryCodes (fix-list item 16): replaces the outstanding set
+// and returns the plaintext codes (shown once; only hashes are stored).
+func (s *Service) GenerateRecoveryCodes(ctx context.Context, ac *AuthContext, password string) ([]string, error) {
+	if !ac.CanChangeCredentials() {
+		return nil, ErrCredentialChangeNotAllowed
+	}
+	if ac.User.PasswordHash == "" || krypto.VerifyPassword(ac.User.PasswordHash, password) != nil {
+		return nil, ErrInvalidCredentials
+	}
+	if !ac.User.TotpEnabled {
+		return nil, ErrMFANotEnrolled
+	}
+	codes := make([]string, 0, 10)
+	hashes := make([]string, 0, 10)
+	for i := 0; i < 10; i++ {
+		c := krypto.NewToken()[:10]
+		codes = append(codes, c)
+		hashes = append(hashes, krypto.SHA256Hex(c))
+	}
+	if err := s.Store.WithTx(ctx, func(tx store.Tx) error {
+		return store.ReplaceRecoveryCodes(ctx, tx, ac.User.ID, hashes)
+	}); err != nil {
+		return nil, err
+	}
+	return codes, nil
 }

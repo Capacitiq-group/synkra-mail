@@ -370,6 +370,7 @@ type APIKey struct {
 	Name       string
 	TokenHash  string
 	Prefix     string
+	Scopes     string
 	LastUsedAt *time.Time
 	ExpiresAt  *time.Time
 	RevokedAt  *time.Time
@@ -378,6 +379,7 @@ type APIKey struct {
 
 func ListAPIKeys(ctx context.Context, q Querier, orgID uuid.UUID) ([]APIKey, error) {
 	rows, err := q.Query(ctx, `select id, org_id, created_by, name, token_hash, prefix, last_used_at, expires_at, revoked_at, created_at
+		, coalesce(scopes,'read')
 		from mail.api_key where org_id=$1 order by created_at`, orgID)
 	if err != nil {
 		return nil, err
@@ -413,10 +415,10 @@ func RevokeAPIKey(ctx context.Context, tx pgx.Tx, id, orgID uuid.UUID) error {
 }
 
 func GetAPIKeyByTokenHash(ctx context.Context, q Querier, tokenHash string) (*APIKey, error) {
-	row := q.QueryRow(ctx, `select id, org_id, created_by, name, token_hash, prefix, last_used_at, expires_at, revoked_at, created_at
+	row := q.QueryRow(ctx, `select id, org_id, created_by, name, token_hash, prefix, coalesce(scopes,'read'), last_used_at, expires_at, revoked_at, created_at
 		from mail.api_key where token_hash=$1`, tokenHash)
 	var k APIKey
-	err := row.Scan(&k.ID, &k.OrgID, &k.CreatedBy, &k.Name, &k.TokenHash, &k.Prefix, &k.LastUsedAt, &k.ExpiresAt, &k.RevokedAt, &k.CreatedAt)
+	err := row.Scan(&k.ID, &k.OrgID, &k.CreatedBy, &k.Name, &k.TokenHash, &k.Prefix, &k.Scopes, &k.LastUsedAt, &k.ExpiresAt, &k.RevokedAt, &k.CreatedAt)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -461,4 +463,44 @@ func GetWebhookByID(ctx context.Context, q Querier, id uuid.UUID) (*Webhook, err
 		return nil, notFound(err)
 	}
 	return &w, nil
+}
+
+// ---- MFA hardening (fix-list item 16) ----
+
+// GetTOTPLastWindow: the 30s window index a TOTP code was last accepted in
+// (replay guard).
+func GetTOTPLastWindow(ctx context.Context, q Querier, userID uuid.UUID) (*int64, error) {
+	var w *int64
+	err := q.QueryRow(ctx, `select totp_last_window from mail."user" where id=$1`, userID).Scan(&w)
+	return w, err
+}
+
+func SetTOTPLastWindow(ctx context.Context, q Querier, userID uuid.UUID, window int64) error {
+	_, err := q.Exec(ctx, `update mail."user" set totp_last_window=$2 where id=$1`, userID, window)
+	return err
+}
+
+// ReplaceRecoveryCodes swaps in a fresh single-use set (hashes only).
+func ReplaceRecoveryCodes(ctx context.Context, tx pgx.Tx, userID uuid.UUID, hashes []string) error {
+	if _, err := tx.Exec(ctx, `delete from mail.recovery_code where user_id=$1 and used_at is null`, userID); err != nil {
+		return err
+	}
+	for _, h := range hashes {
+		if _, err := tx.Exec(ctx, `insert into mail.recovery_code (id, user_id, code_hash) values ($1,$2,$3)`,
+			uuid.New(), userID, h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ConsumeRecoveryCode: single-use. Returns true when the hash matched an
+// outstanding code and the row was marked used in this transaction.
+func ConsumeRecoveryCode(ctx context.Context, tx pgx.Tx, userID uuid.UUID, codeHash string) (bool, error) {
+	ct, err := tx.Exec(ctx, `update mail.recovery_code set used_at=now()
+		where user_id=$1 and code_hash=$2 and used_at is null`, userID, codeHash)
+	if err != nil {
+		return false, err
+	}
+	return ct.RowsAffected() > 0, nil
 }

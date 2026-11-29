@@ -3,6 +3,8 @@
 package e2e
 
 import (
+	"synkra.email/mail/internal/krypto"
+	"time"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -93,7 +95,36 @@ func (s *stack) staffUser(t *testing.T) *model.User {
 	}); err != nil {
 		t.Fatalf("staff user: %v", err)
 	}
+	// Fix-list item 16: staff sessions require MFA. Enrol a known secret so
+	// staffLogin can produce codes.
+	sealed, serr := krypto.SealedString(s.cfg.KMSKeyBytes(), staffTestTOTPSecret)
+	if serr != nil {
+		t.Fatalf("seal staff secret: %v", serr)
+	}
+	if _, err := s.st.Pool.Exec(ctx, `update mail."user" set totp_secret_enc=$2, totp_enabled=true where id=$1`,
+		u.ID, sealed); err != nil {
+		t.Fatalf("staff enrol: %v", err)
+	}
 	return u
+}
+
+// staffTestTOTPSecret: the fixed base32 secret enrolled for every staff
+// user (see staffUser).
+const staffTestTOTPSecret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+
+// staffLogin logs a staff user in with their TOTP code (item 16: staff
+// sessions require MFA).
+func (s *stack) staffLogin(t *testing.T, email string) string {
+	t.Helper()
+	code, err := krypto.TOTPCode(staffTestTOTPSecret, time.Now())
+	if err != nil {
+		t.Fatalf("totp: %v", err)
+	}
+	_, token, err := s.auth.Login(context.Background(), email, "StaffPass123!", "127.0.0.1", "e2e-staff", code)
+	if err != nil {
+		t.Fatalf("staff login: %v", err)
+	}
+	return token
 }
 
 // 1.1 — a wrong id prefix is a bad request, a bare uuid still resolves.
@@ -323,7 +354,7 @@ func TestAppPasswordThrottleOnSubmission(t *testing.T) {
 func TestStaffImpersonationForbidden(t *testing.T) {
 	s := boot(t)
 	staff := s.staffUser(t)
-	token := s.login(t, staff.Email, "StaffPass123!")
+	token := s.staffLogin(t, staff.Email)
 	st, body, _ := s.apiReq(t, "POST", "/api/v1/admin/orgs/"+ids.Format(ids.Org, staff.OrgID)+"/impersonate", token,
 		map[string]string{"user_id": ids.Format(ids.User, staff.ID), "reason": "self test"}, nil)
 	if st != http.StatusForbidden || errCode(body) != "forbidden" {

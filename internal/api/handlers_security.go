@@ -62,12 +62,13 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	ac := authFrom(r.Context())
 	var req struct {
 		Password string `json:"password"`
+	TOTPCode string `json:"totp_code"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "password required")
 		return
 	}
-	if err := s.Auth.DisableTOTP(r.Context(), ac, req.Password); err != nil {
+	if err := s.Auth.DisableTOTP(r.Context(), ac, req.Password, req.TOTPCode); err != nil {
 		mapError(w, err)
 		return
 	}
@@ -381,4 +382,23 @@ func (s *Server) handleActivateDKIMRotation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"activated": true, "selector": dom.NextSelector})
+}
+
+// handleRecoveryCodes (fix-list item 16): replaces the outstanding
+// single-use recovery set; plaintext shown once, only hashes stored.
+func (s *Server) handleRecoveryCodes(w http.ResponseWriter, r *http.Request) {
+	ac := authFrom(r.Context())
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "password confirmation required")
+		return
+	}
+	codes, err := s.Auth.GenerateRecoveryCodes(r.Context(), ac, req.Password)
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"codes": codes, "generated_at": time.Now().UTC()})
 }

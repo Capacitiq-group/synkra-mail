@@ -124,7 +124,7 @@ func TestImpersonationBlocksBackdoors(t *testing.T) {
 	s := boot(t)
 	_, user, _, _ := s.provisionTenant(t, "impback")
 	staff := s.staffUser(t)
-	adminToken := s.login(t, staff.Email, "StaffPass123!")
+	adminToken := s.staffLogin(t, staff.Email)
 
 	st, body, _ := s.apiReq(t, "POST", "/api/v1/admin/orgs/"+ids.Format(ids.Org, staff.OrgID)+"/impersonate", adminToken,
 		map[string]string{"user_id": ids.Format(ids.User, user.ID), "reason": "remediation test"}, nil)
