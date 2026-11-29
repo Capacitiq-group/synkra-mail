@@ -269,6 +269,46 @@ func (d *Deps) quarantine(ctx context.Context, raw []byte, envFrom string, mb *m
 
 // storeMessage writes blob + message + mailbox_item in one transaction.
 func (d *Deps) storeMessage(ctx context.Context, raw []byte, envFrom string, mb *model.Mailbox, dom *model.Domain, av *AuthVerdicts, score float64, folderSpecial string) (*Result, error) {
+	return d.storeMessageOpts(ctx, raw, envFrom, mb, dom, av, score, folderSpecial, false)
+}
+
+// DeliverDirect (fix-list item 8): migration delivers straight to the job's
+// target mailbox — no RCPT routing (the mailbox NAME is not an address), no
+// autoresponder (migrated historical mail must not answer anyone). Quota and
+// spam classification still apply.
+func (d *Deps) DeliverDirect(ctx context.Context, raw []byte, envFrom string, mailboxID uuid.UUID, av *AuthVerdicts) (*Result, error) {
+	mb, err := store.GetMailbox(ctx, d.Store.Pool, mailboxID)
+	if err != nil {
+		return nil, fmt.Errorf("4.3.0 target mailbox lookup failed: %w", err)
+	}
+	// The hosted domain of the mailbox's primary address carries the
+	// message (zone/folder bookkeeping), not the migrated source domain.
+	var domName string
+	err = d.Store.Pool.QueryRow(ctx, `select d.name from mail.address a
+		join mail.domain d on d.id=a.domain_id where a.mailbox_id=$1 and a.is_primary limit 1`, mailboxID).Scan(&domName)
+	if err != nil {
+		return nil, fmt.Errorf("4.3.0 target domain lookup failed: %w", err)
+	}
+	dom, err := store.GetDomainByName(ctx, d.Store.Pool, domName)
+	if err != nil {
+		return nil, fmt.Errorf("4.3.0 target domain lookup failed: %w", err)
+	}
+	q, err := d.CheckQuota(ctx, mb.OrgID)
+	if err != nil {
+		return nil, fmt.Errorf("4.3.0 quota check failed: %w", err)
+	}
+	if q.BeyondGrace {
+		return nil, errors.New("5.2.2 mailbox full — storage grace buffer exhausted")
+	}
+	score := Score(av)
+	folderSpecial := model.FolderInbox
+	if score >= SpamQuarantineScore || (av.DMARC == "fail" && av.DMARCPolicy == "quarantine") {
+		folderSpecial = model.FolderJunk
+	}
+	return d.storeMessageOpts(ctx, raw, envFrom, mb, dom, av, score, folderSpecial, true)
+}
+
+func (d *Deps) storeMessageOpts(ctx context.Context, raw []byte, envFrom string, mb *model.Mailbox, dom *model.Domain, av *AuthVerdicts, score float64, folderSpecial string, skipAutoReply bool) (*Result, error) {
 	parsed, err := mimeutil.Parse(raw)
 	if err != nil {
 		return nil, &SMTPError{Code: 451, Message: "4.3.0 parse failed"}
@@ -369,7 +409,9 @@ func (d *Deps) storeMessage(ctx context.Context, raw []byte, envFrom string, mb 
 	}
 	// Autoresponder (register §12c): window + one-reply-per-sender-per-day
 	// guards run here; the reply itself goes out through the wired sender.
-	if d.AutoReply != nil && envFrom != "" && folder.SpecialUse == model.FolderInbox &&
+	// Migration deliveries skip it (fix-list item 8): historical mail must
+	// not trigger replies.
+	if d.AutoReply != nil && !skipAutoReply && envFrom != "" && folder.SpecialUse == model.FolderInbox &&
 		!isDaemonPath(envFrom) {
 		log.Printf("[ingest] autoresponder check for mailbox %s from %s", mb.ID, logDomain(envFrom))
 		if ok, _ := store.ShouldAutoReply(ctx, d.Store.Pool, mb.ID, time.Now(), envFrom); ok {

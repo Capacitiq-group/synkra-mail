@@ -279,7 +279,12 @@ func (d *Deps) InventoryJob(ctx context.Context, job *store.MigrationJob, src *S
 	}
 
 	items := make([]store.MigrationItem, 0, 256)
+	// The wizard's folder mapping (set at job creation) is authoritative:
+	// inventory fills in suggestions only for folders it has not mapped.
 	folderMap := map[string]string{}
+	for k, v := range job.FolderMap {
+		folderMap[k] = v
+	}
 	total := 0
 	listCmd := c.List("", "*", &imap.ListOptions{})
 	for {
@@ -291,8 +296,11 @@ func (d *Deps) InventoryJob(ctx context.Context, job *store.MigrationJob, src *S
 		if equalFold(name, "INBOX") {
 			name = "INBOX"
 		}
-		dest := suggestedDest(name)
-		folderMap[name] = dest
+		dest, mapped := folderMap[name]
+		if !mapped {
+			dest = suggestedDest(name)
+			folderMap[name] = dest
+		}
 		sel, err := c.Select(name, nil).Wait()
 		if err != nil {
 			continue
@@ -466,8 +474,10 @@ func (d *Deps) deliverOne(ctx context.Context, qd *ingest.Deps, c *imapclient.Cl
 		return
 	}
 
-	rcpt := d.sourceTargetAddr(job)
-	res, derr := qd.DeliverInbound(ctx, raw, "migration@"+d.Cfg.PlatformDomain, rcpt, &ingest.AuthVerdicts{SPF: "none", DKIM: "none", DMARC: "none"})
+	// Fix-list item 8: deliver straight to the job's target mailbox — the
+	// mailbox NAME is not an RFC 5322 address, so routing rcpt through the
+	// MX failed for most jobs. DeliverDirect also skips the autoresponder.
+	res, derr := qd.DeliverDirect(ctx, raw, "migration@"+d.Cfg.PlatformDomain, job.MailboxID, &ingest.AuthVerdicts{SPF: "none", DKIM: "none", DMARC: "none"})
 	if derr != nil {
 		fail(fmt.Errorf("deliver: %w", derr))
 		return
@@ -507,15 +517,5 @@ func (d *Deps) deliverOne(ctx context.Context, qd *ingest.Deps, c *imapclient.Cl
 	})
 }
 
-// sourceTargetAddr resolves the job's target mailbox to a deliverable
-// address (the mailbox NAME is the RFC 5322 address).
-func (d *Deps) sourceTargetAddr(job *store.MigrationJob) string {
-	var name string
-	if err := d.Store.Pool.QueryRow(context.Background(),
-		`select name from mail.mailbox where id=$1`, job.MailboxID).Scan(&name); err != nil {
-		return ""
-	}
-	return name
-}
 
 func strPtr(s string) *string { return &s }

@@ -95,6 +95,13 @@ func (s *Server) handleCreateMigration(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "bad mailbox id")
 		return
 	}
+	// Fix-list item 8: the migration target must be a mailbox in the
+	// caller's org — the old handler accepted any mailbox id.
+	mb, merr := store.GetMailbox(r.Context(), s.Store.Pool, mbID)
+	if merr != nil || mb.OrgID != ac.User.OrgID {
+		writeError(w, http.StatusForbidden, "forbidden", "mailbox not in your organisation")
+		return
+	}
 	var src struct {
 		Password string `json:"password"`
 	}
