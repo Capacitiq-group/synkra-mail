@@ -246,6 +246,16 @@ func (s *Server) handleResumeOwnMailbox(w http.ResponseWriter, r *http.Request) 
 		Reason string `json:"reason"`
 	}
 	_ = decodeJSON(r, &req)
+	// Fix-list item 14: owner resume lifts ONLY the bounce-breaker pause.
+	// A staff pause (paused_admin — abuse, compliance, manual review) is
+	// lifted exclusively from the admin portal; the old code reset any
+	// send_status, so an org admin could undo a platform decision.
+	if mb.SendStatus != "paused_bounces" {
+		writeErrorHint(w, http.StatusForbidden, "forbidden",
+			"This mailbox was paused by the platform and can only be resumed by staff",
+			"contact support; the pause reason is recorded")
+		return
+	}
 	err = s.Store.WithTx(r.Context(), func(tx store.Tx) error {
 		if err := store.SetMailboxSendStatus(r.Context(), tx, mbID, "active", ""); err != nil {
 			return err

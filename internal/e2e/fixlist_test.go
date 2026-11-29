@@ -263,3 +263,45 @@ func TestPaystackWebhook(t *testing.T) {
 		_ = body3
 	}
 }
+
+// Fix-list item 14: owner resume lifts only the bounce pause; a staff pause
+// (paused_admin) is untouchable from the tenant side.
+func TestOwnerResumeCannotLiftStaffPause(t *testing.T) {
+	s := boot(t)
+	_, _, login, pw := s.provisionTenant(t, "pausereason")
+	token := s.login(t, login, pw)
+	ctx := context.Background()
+	orgID, mbID := uuid.Nil, uuid.Nil
+	if err := s.st.Pool.QueryRow(ctx,
+		`select o.id, m.id from mail.org o
+		 join mail."user" u on u.org_id=o.id
+		 join mail.mailbox m on m.org_id=o.id
+		 where u.email=$1 limit 1`, login).Scan(&orgID, &mbID); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	// Staff pause it (abuse/compliance path).
+	if _, err := s.st.Pool.Exec(ctx,
+		`update mail.mailbox set send_status='paused_admin', paused_reason='platform review' where id=$1`, mbID); err != nil {
+		t.Fatal(err)
+	}
+	st, body, _ := s.apiReq(t, "POST", "/api/v1/mailboxes/"+ids.Format(ids.Mailbox, mbID)+"/resume", token,
+		map[string]string{"reason": "self-service"}, nil)
+	if st != http.StatusForbidden {
+		t.Fatalf("owner resume of staff pause: %d %v, want 403", st, body)
+	}
+	var sendStatus string
+	_ = s.st.Pool.QueryRow(ctx, `select send_status from mail.mailbox where id=$1`, mbID).Scan(&sendStatus)
+	if sendStatus != "paused_admin" {
+		t.Fatalf("send_status after resume attempt = %s", sendStatus)
+	}
+	// The bounce pause is still owner-resumable (existing behaviour).
+	if _, err := s.st.Pool.Exec(ctx,
+		`update mail.mailbox set send_status='paused_bounces', paused_reason='breaker trip' where id=$1`, mbID); err != nil {
+		t.Fatal(err)
+	}
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/mailboxes/"+ids.Format(ids.Mailbox, mbID)+"/resume", token,
+		map[string]string{"reason": "addresses corrected"}, nil)
+	if st != http.StatusOK {
+		t.Fatalf("owner resume of bounce pause: %d, want 200", st)
+	}
+}
