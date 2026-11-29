@@ -42,12 +42,16 @@ type Deps struct {
 }
 
 // SourceConfig is the job's source jsonb (unsealed copy for the worker).
+// The handler persists the ciphertext under password_sealed (the plaintext
+// field is deleted before the row is written) — reading `password` here is
+// what made every migration job fail with "source password missing"
+// (fix-list item 6).
 type SourceConfig struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Security string `json:"security"` // none | starttls | tls
 	Username string `json:"username"`
-	Password string `json:"password"` // sealed in the DB row; unsealed here
+	Password string `json:"password_sealed"` // enc1.-sealed at rest; unsealed here
 }
 
 func UnsealSource(raw json.RawMessage, kmsKey []byte) (*SourceConfig, error) {
