@@ -80,12 +80,27 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) remoteIP(r *http.Request) string {
 	// X-Forwarded-For is trusted only when the deployment says a proxy is in
-	// front (audit item 6: an untrusted XFF made the throttle both a lockout
-	// weapon and a spray bypass). The RealIP middleware is likewise gated in
-	// cmd/maild.
+	// front (audit item 6). Fix-list item 15: the FIRST entry is the
+	// CLIENT-controlled one — a spoofed XFF defeated the per-IP throttle
+	// entirely behind a proxy. The rightmost entry is the one our own proxy
+	// appended (one trusted proxy layer), and an explicit X-Real-IP set by
+	// the proxy wins over both. Without TrustedProxy we only ever look at
+	// the socket address.
 	if s.Cfg != nil && s.Cfg.TrustedProxy {
+		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
+			if net.ParseIP(real) != nil {
+				return real
+			}
+		}
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			return strings.TrimSpace(strings.Split(fwd, ",")[0])
+			parts := strings.Split(fwd, ",")
+			candidate := strings.TrimSpace(parts[len(parts)-1])
+			if ip := net.ParseIP(candidate); ip != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsUnspecified() {
+				return candidate
+			}
+			// A private rightmost hop means more than one proxy layer sits
+			// in front: fall back to the socket (fail closed — the shared
+			// IP is safer than a spoofable one).
 		}
 	}
 	host := r.RemoteAddr
