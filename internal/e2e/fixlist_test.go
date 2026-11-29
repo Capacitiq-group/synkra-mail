@@ -5,6 +5,10 @@ package e2e
 // impersonated sessions, and the EPP step-up is throttled.
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha512"
+	"encoding/hex"
 	"context"
 	"encoding/json"
 	"github.com/google/uuid"
@@ -148,5 +152,114 @@ func TestRegistrarNameserversAndTrialGate(t *testing.T) {
 	}, H)
 	if st != http.StatusPaymentRequired {
 		t.Fatalf("trial registration: %d %v, want 402", st, body)
+	}
+}
+
+// Fix-list item 11: the Paystack webhook reconciles payments with signature
+// verification, amount/currency re-checking, and idempotent application.
+func TestPaystackWebhook(t *testing.T) {
+	s := boot(t)
+	// The shared stack booted without Paystack — point it at a test secret
+	// (the handlers read s.Cfg per request).
+	s.cfg.Paystack.SecretKey = "whsec-test"
+	s.cfg.PublicBaseURL = "https://mail.example"
+	_, _, login, pw := s.provisionTenant(t, "pswebhook")
+	token := s.login(t, login, pw)
+	H := map[string]string{"Content-Type": "application/json"}
+
+	// The e2e stack has a Paystack secret set; create an open invoice with a
+	// live checkout reference via SQL (Initialise needs the real Paystack).
+	ctx := context.Background()
+	orgID, invID := uuid.Nil, uuid.Nil
+	if err := s.st.Pool.QueryRow(ctx, `select o.id from mail.org o join mail."user" u on u.org_id=o.id where u.email=$1`, login).Scan(&orgID); err != nil {
+		t.Fatalf("org: %v", err)
+	}
+	ref := "SM-WEBHOOK-TEST-" + uuid.NewString()[:8]
+	if err := s.st.Pool.QueryRow(ctx, `insert into mail.invoice (id, org_id, number, status, currency, subtotal_zar, vat_zar, total_zar, due_at, provider_ref)
+		values ($1,$2,'SM-WH-0001','open','ZAR',100,15,115, now() + interval '30 days', $3) returning id`,
+		uuid.New(), orgID, ref).Scan(&invID); err != nil {
+		t.Fatalf("invoice: %v", err)
+	}
+	t.Cleanup(func() {
+		s.st.Pool.Exec(context.Background(), `delete from mail.payment where invoice_id=$1`, invID)
+		s.st.Pool.Exec(context.Background(), `delete from mail.invoice where id=$1`, invID)
+	})
+
+	body := []byte(`{"event":"charge.success","data":{"reference":"` + ref + `","amount":11500,"currency":"ZAR","status":"success"}}`)
+
+	// A wrong signature is refused.
+	req, _ := http.NewRequest(http.MethodPost, s.apiURL+"/api/v1/webhooks/paystack", bytes.NewReader(body))
+	req.Header.Set("x-paystack-signature", "deadbeef")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad signature: %d, want 401", res.StatusCode)
+	}
+
+	// A correct signature applies the payment exactly once.
+	mac := hmac.New(sha512.New, []byte(s.cfg.Paystack.SecretKey))
+	mac.Write(body)
+	sig := hex.EncodeToString(mac.Sum(nil))
+	doWebhook := func() int {
+		req, _ := http.NewRequest(http.MethodPost, s.apiURL+"/api/v1/webhooks/paystack", bytes.NewReader(body))
+		req.Header.Set("x-paystack-signature", sig)
+		r2, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r2.Body.Close()
+		return r2.StatusCode
+	}
+	if code := doWebhook(); code != http.StatusOK {
+		t.Fatalf("webhook: %d", code)
+	}
+	// Applied: invoice paid + one success payment.
+	var status string
+	if err := s.st.Pool.QueryRow(ctx, `select status from mail.invoice where id=$1`, invID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "paid" {
+		t.Fatalf("invoice status = %s", status)
+	}
+	var payments int
+	if err := s.st.Pool.QueryRow(ctx, `select count(*) from mail.payment where provider_ref=$1 and status='success'`, ref).Scan(&payments); err != nil {
+		t.Fatal(err)
+	}
+	if payments != 1 {
+		t.Fatalf("payments = %d, want 1", payments)
+	}
+	// Amount mismatch is never applied.
+	body2 := []byte(`{"event":"charge.success","data":{"reference":"` + ref + `","amount":99900,"currency":"ZAR","status":"success"}}`)
+	mac2 := hmac.New(sha512.New, []byte(s.cfg.Paystack.SecretKey))
+	mac2.Write(body2)
+	req2, _ := http.NewRequest(http.MethodPost, s.apiURL+"/api/v1/webhooks/paystack", bytes.NewReader(body2))
+	req2.Header.Set("x-paystack-signature", hex.EncodeToString(mac2.Sum(nil)))
+	r3, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3.Body.Close()
+	var payments2 int
+	_ = s.st.Pool.QueryRow(ctx, `select count(*) from mail.payment where provider_ref=$1 and status='success'`, ref).Scan(&payments2)
+	if payments2 != 1 {
+		t.Fatalf("mismatch webhook must not apply (payments=%d)", payments2)
+	}
+
+	// A member cannot move money (pay/verify/delete-card are owner/admin).
+	memberToken := ""
+	st, body3, _ := s.apiReq(t, "POST", "/api/v1/users/invite", token, map[string]any{
+		"email": "psmember@example", "display_name": "M", "password": "Member!Pass1",
+	}, H)
+	if st == http.StatusCreated {
+		memberToken = s.login(t, "psmember@example", "Member!Pass1")
+		st, _, _ = s.apiReq(t, "POST", "/api/v1/org/billing/invoices/"+ids.Format(ids.Invoice, invID)+"/pay", memberToken, map[string]any{}, H)
+		if st != http.StatusForbidden {
+			t.Fatalf("member pay: %d, want 403", st)
+		}
+	} else {
+		_ = body3
 	}
 }

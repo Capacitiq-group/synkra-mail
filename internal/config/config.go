@@ -52,6 +52,7 @@ type Config struct {
 	IMAPAddr       string // IMAP listener (port 993 prod)
 	HTTPAddr       string // internal API (webmail + admin clients)
 	CoreURL        string // explicit core base URL for cross-process callers (fix-list item 2)
+	PublicBaseURL  string // https base the users browse (callback_url, e-mail links)
 	TrackerAddr    string // isolated tracking service listener
 	TrackerURL     string // public base URL of the tracker (used for URL rewriting)
 
@@ -241,6 +242,7 @@ func Load() (*Config, error) {
 		IMAPAddr:       envStr("SYNKRA_MAIL_IMAP_ADDR", "127.0.0.1:1143"),
 		HTTPAddr:       envStr("SYNKRA_MAIL_HTTP_ADDR", "127.0.0.1:8080"),
 		CoreURL:        envStr("SYNKRA_MAIL_CORE_URL", ""),
+		PublicBaseURL:  envStr("SYNKRA_MAIL_PUBLIC_BASE_URL", ""),
 		TrackerAddr:    envStr("SYNKRA_MAIL_TRACKER_ADDR", "127.0.0.1:8081"),
 		TrackerURL:     envStr("SYNKRA_MAIL_TRACKER_URL", "http://127.0.0.1:8081"),
 

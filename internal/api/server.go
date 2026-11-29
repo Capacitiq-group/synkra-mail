@@ -157,15 +157,20 @@ func (s *Server) Routes() http.Handler {
 
 			// Billing (phase 11)
 			r.Get("/org/billing", s.handleBillingSummary)
-			r.Put("/org/billing/contact", s.handleBillingContact)
 			r.Get("/org/billing/preview", s.handleBillingPreview)
 			r.Post("/org/billing/invoices", s.handleCreateInvoice)
 			r.Get("/org/billing/invoices", s.handleListInvoices)
 			r.Get("/org/billing/invoices/{id}", s.handleGetInvoice)
-			r.Post("/org/billing/invoices/{id}/pay", s.handlePayInvoice)
-			r.Post("/org/billing/invoices/{id}/verify", s.handleVerifyInvoice)
+			// Billing money moves (fix-list item 11): owner/admin, never
+			// impersonated.
+			r.Group(func(r chi.Router) {
+				r.Use(s.requireNotImpersonating, s.requireOrgAdmin)
+				r.Put("/org/billing/contact", s.handleBillingContact)
+				r.Post("/org/billing/invoices/{id}/pay", s.handlePayInvoice)
+				r.Post("/org/billing/invoices/{id}/verify", s.handleVerifyInvoice)
+				r.Delete("/org/billing/payment-methods/{id}", s.handleDeletePaymentMethod)
+			})
 			r.Post("/org/billing/invoices/{id}/mark-paid", s.handleMarkInvoicePaid)
-			r.Delete("/org/billing/payment-methods/{id}", s.handleDeletePaymentMethod)
 
 			// IMAP migration assistant (phase 11)
 			r.Post("/org/migrations/source-folders", s.handleMigrationProbe)
@@ -254,6 +259,11 @@ func (s *Server) Routes() http.Handler {
 			r.Get("/admin/stats", s.handleAdminStats)
 			r.Get("/admin/orgs/{id}/jobs", s.handleAdminOrgJobs)
 		})
+
+		// Paystack webhook (fix-list item 11): HMAC signature verified, no
+		// session — it reconciles payments even when the payer never comes
+		// back to the verify poll.
+		r.Post("/webhooks/paystack", s.handlePaystackWebhook)
 
 		// Internal: the isolated tracker posts events here (HMAC-authenticated —
 		// it holds no database credentials, Section 9.1). Body capped BEFORE

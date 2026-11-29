@@ -14,6 +14,16 @@
 package api
 
 import (
+	"log"
+
+	"fmt"
+
+	"crypto/subtle"
+
+	"crypto/sha512"
+
+	"crypto/hmac"
+
 	"encoding/json"
 	"math"
 	"net/http"
@@ -245,9 +255,19 @@ func (s *Server) handlePayInvoice(w http.ResponseWriter, r *http.Request) {
 	if email == "" {
 		email = ac.User.Email
 	}
-	ref := "SM-" + inv.Number + "-" + time.Now().UTC().Format("20060102150405")
+	if inv.ProviderRef != nil && *inv.ProviderRef != "" {
+		// Fix-list item 11: re-paying must not orphan the live checkout.
+		writeError(w, http.StatusConflict, "conflict",
+			"a checkout is already in progress for this invoice — verify it or contact support before starting another")
+		return
+	}
+	ref := "SM-" + inv.Number + "-" + time.Now().UTC().Format("20060102150405") + "-" + uuid.NewString()[:6]
+	// Fix-list item 11: the hosted checkout redirects back to the webmail
+	// billing page, which then polls verify — without callback_url the payer
+	// is stranded on Paystack's generic page.
+	callback := s.Cfg.PublicBaseURL + "/settings/billing?verify=" + ref
 	url, err := paystack.New(s.Cfg.Paystack.SecretKey).Initialise(r.Context(), email,
-		int64(math.Round(inv.Total*100)), "ZAR", ref, "")
+		int64(math.Round(inv.Total*100)), "ZAR", ref, callback)
 	if err != nil {
 		mapError(w, err)
 		return
@@ -291,6 +311,23 @@ func (s *Server) handleVerifyInvoice(w http.ResponseWriter, r *http.Request) {
 	}
 	if t.Status != "success" {
 		writeJSON(w, http.StatusOK, map[string]any{"verified": false, "status": t.Status})
+		return
+	}
+	// Fix-list item 11: the amount and currency on the wire must match the
+	// invoice — Paystack's amount is in subunits (cents). A mismatched
+	// payment is never auto-applied; it lands on the reconciliation queue.
+	if t.Currency != "ZAR" || t.Amount != int64(math.Round(inv.Total*100)) {
+		log.Printf("[billing] MISMATCH invoice %s ref %s: paystack %s %d, invoice ZAR %.2f",
+			inv.Number, *inv.ProviderRef, t.Currency, t.Amount, inv.Total)
+		writeErrorHint(w, http.StatusConflict, "amount_mismatch",
+			"The payment amount or currency does not match this invoice — no change was applied",
+			"the transaction reference has been recorded for manual reconciliation")
+		return
+	}
+	// Idempotency: a repeated verify (poll, callback, webhook racing) applies
+	// once — a payment row with this provider ref already succeeded.
+	if paid, perr := store.PaymentExistsByRef(r.Context(), s.Store.Pool, t.Reference); perr == nil && paid {
+		writeJSON(w, http.StatusOK, map[string]any{"verified": true, "status": "paid", "idempotent": true})
 		return
 	}
 	if err := s.Store.WithTx(r.Context(), func(tx store.Tx) error {
@@ -392,3 +429,73 @@ func fmtPrice(v float64) string {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+// handlePaystackWebhook (fix-list item 11): server-to-server reconciliation.
+// Paystack signs the raw body with the secret key (HMAC-SHA512, x-paystack-signature).
+// Only charge.success for references we issued is acted on; the amount and
+// currency are re-checked against the invoice; application is idempotent.
+func (s *Server) handlePaystackWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.Cfg.Paystack.SecretKey == "" {
+		writeError(w, http.StatusNotImplemented, "not_configured", "paystack not configured")
+		return
+	}
+	body, err := readBody(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "bad body")
+		return
+	}
+	sig := r.Header.Get("x-paystack-signature")
+	mac := hmac.New(sha512.New, []byte(s.Cfg.Paystack.SecretKey))
+	mac.Write(body)
+	expect := fmt.Sprintf("%x", mac.Sum(nil))
+	if sig == "" || subtle.ConstantTimeCompare([]byte(sig), []byte(expect)) != 1 {
+		log.Printf("[billing] webhook signature mismatch")
+		writeError(w, http.StatusUnauthorized, "invalid_signature", "signature verification failed")
+		return
+	}
+	var event struct {
+		Event string `json:"event"`
+		Data  struct {
+			Reference string `json:"reference"`
+			Status    string `json:"status"`
+			Amount    int64  `json:"amount"`
+			Currency  string `json:"currency"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &event); err != nil || event.Event != "charge.success" {
+		w.WriteHeader(http.StatusOK) // uninteresting events are acknowledged
+		return
+	}
+	ref := event.Data.Reference
+	inv, err := store.GetInvoiceByProviderRef(r.Context(), s.Store.Pool, ref)
+	if err != nil {
+		log.Printf("[billing] webhook for unknown reference %s", ref)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if paid, _ := store.PaymentExistsByRef(r.Context(), s.Store.Pool, ref); paid {
+		w.WriteHeader(http.StatusOK) // already applied
+		return
+	}
+	if event.Data.Currency != "ZAR" || event.Data.Amount != int64(math.Round(inv.Total*100)) {
+		log.Printf("[billing] webhook MISMATCH invoice %s ref %s: %s %d vs ZAR %.2f",
+			inv.Number, ref, event.Data.Currency, event.Data.Amount, inv.Total)
+		writeError(w, http.StatusOK, "", "") // acknowledged; reconciliation list
+		return
+	}
+	if err := s.Store.WithTx(r.Context(), func(tx store.Tx) error {
+		if err := store.MarkInvoicePaid(r.Context(), tx, inv.ID, ref); err != nil {
+			return err
+		}
+		return store.RecordPayment(r.Context(), tx, &store.Payment{
+			OrgID: inv.OrgID, InvoiceID: &inv.ID, AmountZAR: inv.Total, Currency: "ZAR",
+			Status: "success", Provider: "paystack", ProviderRef: &ref,
+			PaidAt: ptrTime(time.Now().UTC()),
+		})
+	}); err != nil {
+		log.Printf("[billing] webhook apply %s: %v", ref, err)
+		writeError(w, http.StatusInternalServerError, "internal", "reconciliation failed")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}

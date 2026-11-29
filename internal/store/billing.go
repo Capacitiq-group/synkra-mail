@@ -87,16 +87,22 @@ func ListInvoices(ctx context.Context, q Querier, orgID uuid.UUID) ([]*Invoice, 
 	return out, rows.Err()
 }
 
-// NextInvoiceNumber: SM-YYYY-####, per-year sequence.
+// NextInvoiceNumber: SM-YYYY-####, per-year sequence. count(*)+1 collided
+// whenever an invoice was deleted (or two creators raced) — the sequence now
+// takes max(existing suffix)+1 inside an advisory lock, and CreateInvoice
+// retries on the unique index as a last resort (fix-list item 11).
 func NextInvoiceNumber(ctx context.Context, tx pgx.Tx) (string, error) {
 	year := time.Now().UTC().Year()
-	var seq int
-	err := tx.QueryRow(ctx, `select count(*)+1 from mail.invoice where number like $1`,
-		fmt.Sprintf("SM-%d-%%", year)).Scan(&seq)
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, fmt.Sprintf("invoice-number-%d", year)); err != nil {
+		return "", err
+	}
+	var maxSeq int
+	err := tx.QueryRow(ctx, `select coalesce(max(substring(number from '[0-9]+$')::int), 0)
+		from mail.invoice where number like $1`, fmt.Sprintf("SM-%d-%%", year)).Scan(&maxSeq)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("SM-%d-%04d", year, seq), nil
+	return fmt.Sprintf("SM-%d-%04d", year, maxSeq+1), nil
 }
 
 // CreateInvoice inserts an invoice with computed per-line VAT. Lines arrive
@@ -137,7 +143,12 @@ func MarkInvoicePaid(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, provid
 }
 
 func SetInvoicePayURL(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, ref, url string) error {
-	_, err := tx.Exec(ctx, `update mail.invoice set provider_ref=$2, pay_url=$3 where id=$1`, invoiceID, ref, url)
+	// Fix-list item 11: re-paying must not overwrite the live checkout
+	// reference — the old UPDATE let a second pay attempt orphan the first
+	// Paystack charge. The guard belongs to the pay handler's conflict
+	// check; this is the belt-and-braces constraint.
+	_, err := tx.Exec(ctx, `update mail.invoice set provider_ref=$2, pay_url=$3
+		where id=$1 and (provider_ref is null or provider_ref='')`, invoiceID, ref, url)
 	return err
 }
 
@@ -258,4 +269,20 @@ func CountOrgMailboxes(ctx context.Context, q Querier, orgID uuid.UUID) (int, er
 	var n int
 	err := q.QueryRow(ctx, `select count(*) from mail.mailbox where org_id=$1`, orgID).Scan(&n)
 	return n, err
+}
+
+// GetInvoiceByProviderRef (fix-list item 11): webhook reconciliation looks
+// the invoice up by the checkout reference we issued.
+func GetInvoiceByProviderRef(ctx context.Context, q Querier, ref string) (*Invoice, error) {
+	row := q.QueryRow(ctx, invoiceSelect+` where provider_ref=$1`, ref)
+	return scanInvoice(row)
+}
+
+// PaymentExistsByRef (fix-list item 11): idempotency guard — a reference is
+// applied to a payment row exactly once (verify poll, callback and webhook
+// can race).
+func PaymentExistsByRef(ctx context.Context, q Querier, ref string) (bool, error) {
+	var n int
+	err := q.QueryRow(ctx, `select count(*) from mail.payment where provider_ref=$1 and status='success'`, ref).Scan(&n)
+	return n > 0, err
 }
