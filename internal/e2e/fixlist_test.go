@@ -5,6 +5,9 @@ package e2e
 // impersonated sessions, and the EPP step-up is throttled.
 
 import (
+	"context"
+	"encoding/json"
+	"github.com/google/uuid"
 	"net/http"
 	"testing"
 
@@ -95,5 +98,55 @@ func TestRegistrarRoutesRefuseImpersonation(t *testing.T) {
 	st, _, _ = s.apiReq(t, "POST", "/api/v1/domains/"+domID+"/transfer-out", impToken, map[string]any{"target": "other-registrar"}, H)
 	if st != http.StatusForbidden {
 		t.Fatalf("impersonated transfer-out: %d, want 403", st)
+	}
+}
+
+// Fix-list item 10: delegation points at OUR nameserver pair (not
+// ns1.<mx-hostname>), and a trial subscription cannot spend the
+// registrar's money.
+func TestRegistrarNameserversAndTrialGate(t *testing.T) {
+	s := boot(t)
+	_, _, login, pw := s.provisionTenant(t, "nsgate")
+	token := s.login(t, login, pw)
+	H := map[string]string{"Content-Type": "application/json"}
+
+	st, body, _ := s.apiReq(t, "POST", "/api/v1/domains/register", token, map[string]any{
+		"name": "nsgate.co.za", "years": 1, "ns_mode": "synkra",
+		"registrant": map[string]any{"first_name": "N", "last_name": "S", "email": login, "country_code": "ZA"},
+	}, H)
+	if st != http.StatusCreated {
+		t.Fatalf("register: %d %v", st, body)
+	}
+	domID := body["domain_id"].(string)
+	st, body, _ = s.apiReq(t, "GET", "/api/v1/domains/"+domID, token, nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("domain detail: %d", st)
+	}
+	reg, _ := body["registrar"].(map[string]any)
+	nsRaw, _ := json.Marshal(reg["nameservers"])
+	var ns []string
+	_ = json.Unmarshal(nsRaw, &ns)
+	if len(ns) < 2 || ns[0] != "ns1.synkra.email" || ns[1] != "ns2.synkra.email" {
+		t.Fatalf("nameservers = %v, want ns1/ns2.synkra.email (the old code produced ns1.<mx-host>)", ns)
+	}
+
+	// Trial gate: flip the org's subscription to trial → registration 402.
+	_, _, login2, pw2 := s.provisionTenant(t, "nstrial")
+	ctx := context.Background()
+	var orgID uuid.UUID
+	if err := s.st.Pool.QueryRow(ctx,
+		`select o.id from mail.org o join mail."user" u on u.org_id=o.id where u.email=$1`, login2).Scan(&orgID); err != nil {
+		t.Fatalf("org lookup: %v", err)
+	}
+	if _, err := s.st.Pool.Exec(ctx, `update mail.subscription set status='trial' where org_id=$1`, orgID); err != nil {
+		t.Fatalf("trial flip: %v", err)
+	}
+	token2 := s.login(t, login2, pw2)
+	st, body, _ = s.apiReq(t, "POST", "/api/v1/domains/register", token2, map[string]any{
+		"name": "trialgate.co.za", "years": 1, "ns_mode": "synkra",
+		"registrant": map[string]any{"first_name": "T", "last_name": "G", "email": login2, "country_code": "ZA"},
+	}, H)
+	if st != http.StatusPaymentRequired {
+		t.Fatalf("trial registration: %d %v, want 402", st, body)
 	}
 }

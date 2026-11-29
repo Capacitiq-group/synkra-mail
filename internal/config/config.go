@@ -30,6 +30,8 @@ type Config struct {
 	// Reporting-MTA and the Message-ID domain, all in one knob. It must be a
 	// resolvable A/AAAA with matching PTR (FCrDNS) — the sending VPS's mail name.
 	Hostname string
+	NS1Host          string // authoritative NS host (fix-list item 10)
+	NS2Host          string
 
 	TrackingSecret string // HMAC secret shared between mail core and the tracker (rotatable)
 
@@ -210,6 +212,8 @@ func Load() (*Config, error) {
 		// Default follows the planned Stage-A VPS (mx1.synkra.email did not
 		// resolve at the 2026-11-25 DNS check; mx1.synkra.co.za does).
 		Hostname:       envStr("SYNKRA_MAIL_HOSTNAME", "mx1.synkra.co.za"),
+		NS1Host:        envStr("SYNKRA_MAIL_NS1", "ns1.synkra.email"),
+		NS2Host:        envStr("SYNKRA_MAIL_NS2", "ns2.synkra.email"),
 		TrackingSecret: envStr("SYNKRA_MAIL_TRACKING_SECRET", "dev-tracking-secret"),
 
 		BlobMode: envStr("SYNKRA_MAIL_BLOB_MODE", "fs"),

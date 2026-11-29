@@ -29,6 +29,13 @@ func (s *Server) reg() registrar.Registrar {
 	if s.Cfg.Registrar.APIKey != "" {
 		return registrar.NewOner(s.Cfg.Registrar.BaseURL, s.Cfg.Registrar.APIKey)
 	}
+	if s.Cfg.Env == "prod" {
+		// Fix-list item 10: the oner wire paths are marked TODO(oner-verify)
+		// (the docs were unreachable at build time). Dry-run success is a
+		// dev convenience — never in prod: refuse rather than lie about a
+		// registration that did not happen.
+		return registrar.Unconfigured{}
+	}
 	return registrar.DryRun{}
 }
 
@@ -123,21 +130,34 @@ func (s *Server) handleRegisterDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ns := []string{"ns1." + s.Cfg.Hostname, "ns2." + s.Cfg.Hostname}
+	// Fix-list item 10: the delegation must point at OUR nameservers —
+	// ns1.<Hostname> produced ns1.mx1.synkra.co.za for a hostname that is an
+	// MX, not a nameserver host. NS hosts are their own config pair
+	// (SYNKRA_MAIL_NS1/NS2, default ns1/ns2.<PlatformDomain>).
+	ns := []string{s.Cfg.NS1Host, s.Cfg.NS2Host}
 	managed := "full"
 	if req.NSMode == "custom" {
 		ns = req.CustomNS
 		managed = "partial"
 	}
 
-	info, err := s.reg().Register(r.Context(), name, req.Years, req.Registrant, ns)
-	if err != nil {
-		mapError(w, err)
+	// Payment/plan gate (fix-list item 10): registration is a paid
+	// registrar action — a trial subscription cannot spend the platform's
+	// money, and the per-org domain cap still applies.
+	if sub, serr := store.GetActiveSubscription(r.Context(), s.Store.Pool, ac.User.OrgID); serr == nil && sub.Status == "trial" {
+		writeError(w, http.StatusPaymentRequired, "payment_required",
+			"domain registration needs an active paid subscription — upgrade first (you keep DNS hosting on the platform domain meanwhile)")
+		return
+	}
+	if n, _ := store.CountDomainsByOrg(r.Context(), s.Store.Pool, ac.User.OrgID); n >= s.Cfg.MaxDomainsPerOrg {
+		writeError(w, http.StatusBadRequest, "limit_exceeded", "domain limit reached for the organisation")
 		return
 	}
 
-	// Domain row: reuse the phase-8 creation invariants (cap, keys, audit),
-	// then overlay the registrar columns.
+	// Fix-list item 10: the DB row is created BEFORE the registrar call.
+	// The old order could charge the registrar and then fail the insert,
+	// leaving a paid orphan; now a registrar failure is compensated by
+	// removing the pending row and audited.
 	d := &model.Domain{
 		ID:             uuid.New(),
 		OrgID:          &ac.User.OrgID,
@@ -148,6 +168,20 @@ func (s *Server) handleRegisterDomain(w http.ResponseWriter, r *http.Request) {
 	if err := s.Store.WithTx(r.Context(), func(tx store.Tx) error {
 		return store.CreateDomain(r.Context(), tx, d)
 	}); err != nil {
+		if strings.Contains(err.Error(), "duplicate") || strings.Contains(err.Error(), "unique") {
+			writeError(w, http.StatusConflict, "conflict", "domain already present")
+			return
+		}
+		mapError(w, err)
+		return
+	}
+
+	info, err := s.reg().Register(r.Context(), name, req.Years, req.Registrant, ns)
+	if err != nil {
+		_, _ = s.Store.Pool.Exec(r.Context(), `delete from mail.domain where id=$1 and status='pending'`, d.ID)
+		_ = s.Store.WithTx(r.Context(), func(tx store.Tx) error {
+			return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, false, "domain.register.failed", "domain", d.ID.String(), name, jsonBytes(map[string]any{"error": err.Error()}))
+		})
 		mapError(w, err)
 		return
 	}
@@ -253,7 +287,7 @@ func (s *Server) handleDomainNameservers(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if mode == "synkra" {
-		ns = []string{"ns1." + s.Cfg.Hostname, "ns2." + s.Cfg.Hostname}
+		ns = []string{s.Cfg.NS1Host, s.Cfg.NS2Host}
 	}
 	if err := s.reg().SetNameservers(r.Context(), dom.Name, ns); err != nil {
 		mapError(w, err)

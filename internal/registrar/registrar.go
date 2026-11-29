@@ -195,3 +195,44 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+// Unconfigured (fix-list item 10): the registrar stub served in prod when
+// no API key is configured. Every call refuses instead of simulating
+// success — a paid registration must never be faked.
+type Unconfigured struct{}
+
+var ErrUnconfigured = errors.New("registrar not configured (set SYNKRA_MAIL_REGISTRAR_API_KEY); the oner wire paths are still TODO(oner-verify)")
+
+func (Unconfigured) CheckAvailable(ctx context.Context, names []string) ([]Check, error) {
+	return nil, ErrUnconfigured
+}
+func (Unconfigured) Register(ctx context.Context, name string, years int, registrant RegistrantContact, nameservers []string) (*DomainInfo, error) {
+	return nil, ErrUnconfigured
+}
+func (Unconfigured) Info(ctx context.Context, name string) (*DomainInfo, error) {
+	return nil, ErrUnconfigured
+}
+func (Unconfigured) SetNameservers(ctx context.Context, name string, ns []string) error {
+	return ErrUnconfigured
+}
+func (Unconfigured) SetTransferLock(ctx context.Context, name string, enabled bool) error {
+	return ErrUnconfigured
+}
+func (Unconfigured) SetWhoisPrivacy(ctx context.Context, name string, enabled bool) error {
+	return ErrUnconfigured
+}
+func (Unconfigured) SetAutoRenew(ctx context.Context, name string, enabled bool) error {
+	return ErrUnconfigured
+}
+func (Unconfigured) SetRegistrant(ctx context.Context, name string, registrant RegistrantContact) error {
+	return ErrUnconfigured
+}
+func (Unconfigured) Renew(ctx context.Context, name string, years int) (*time.Time, error) {
+	return nil, ErrUnconfigured
+}
+func (Unconfigured) EPPCode(ctx context.Context, name string) (string, error) {
+	return "", ErrUnconfigured
+}
+func (Unconfigured) TransferOut(ctx context.Context, name, eppCode string) error {
+	return ErrUnconfigured
+}
