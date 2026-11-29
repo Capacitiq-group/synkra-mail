@@ -83,9 +83,30 @@ func (c *cappedListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Per-source fairness (fix-list item 19): one IP cannot hold the whole
+	// inbound cap — excess connections are closed immediately (421).
+	ip := ""
+	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		ip = ta.IP.String()
+	}
+	if ip != "" && !acquireConn(ip) {
+		conn.Close()
+		return nil, errTooManyFromIP
+	}
 	c.sem <- struct{}{}
-	return &cappedConn{Conn: conn, release: func() { <-c.sem }}, nil
+	return &cappedConn{Conn: conn, release: func() {
+		if ip != "" {
+			releaseConn(ip)
+		}
+		<-c.sem
+	}}, nil
 }
+
+var errTooManyFromIP = &net.OpError{Op: "accept", Err: errTooManyFromIPInner{}}
+
+type errTooManyFromIPInner struct{}
+
+func (errTooManyFromIPInner) Error() string { return "too many connections from source ip" }
 
 type cappedConn struct {
 	net.Conn
@@ -116,6 +137,7 @@ type inboundSession struct {
 	helo     string
 	from     string
 	rcpts    []string
+	badRcpts int // unknown-recipient count for the tarpit (fix-list item 19)
 }
 
 func (s *inboundSession) Reset() {
@@ -148,9 +170,15 @@ func (s *inboundSession) Rcpt(to string, opts *gosmtp.RcptOptions) error {
 			if derr != nil {
 				return &gosmtp.SMTPError{Code: 554, Message: "5.1.1 relay access denied"}
 			}
+			s.badRcpts++
 			return &gosmtp.SMTPError{Code: 550, EnhancedCode: gosmtp.EnhancedCode{5, 1, 1}, Message: "no such mailbox"}
 		}
 		return &gosmtp.SMTPError{Code: 451, Message: "4.3.0 temporary failure"}
+	}
+	// Directory-harvest tarpit (fix-list item 19): after 5 unknown-mailbox
+	// rejections in one connection, every further RCPT pays a 1s delay.
+	if s.badRcpts >= 5 {
+		time.Sleep(time.Second)
 	}
 	if len(s.rcpts) >= 50 {
 		return &gosmtp.SMTPError{Code: 452, Message: "4.5.3 too many recipients"}
@@ -202,6 +230,18 @@ func resQuar(r *ingest.Result) bool {
 // Verdict *decisions* are applied by ingest.Score + DeliverInbound, not here.
 func (s *Server) verifyAuth(ctx context.Context, raw []byte, ip net.IP, helo, envFrom string) *ingest.AuthVerdicts {
 	av := &ingest.AuthVerdicts{SPF: "none", DKIM: "none", DMARC: "none"}
+
+	// DNSBL (fix-list item 19): the connecting IP against the standard
+	// blocklists — a hit adds +6 to the spam score (Score). Lookups are
+	// cached for 10 minutes; the resolver is injectable for tests.
+	if ip != nil {
+		av.DNSBL = dnsblHit(ctx, ip)
+	}
+	// Malware hook (fix-list item 19): deployments can wire a scanner via
+	// SetMalwareHook — nil hook = not scanned (the verdict stays honest).
+	if MalwareHook != nil && MalwareHook(ctx, raw) {
+		av.Malware = true
+	}
 
 	// SPF (library evaluates; we record).
 	if ip != nil && envFrom != "" {
@@ -420,4 +460,93 @@ func (s *subSession) Data(r io.Reader) error {
 	// relayed verbatim, so bare LF must become CRLF here.
 	raw = mimeutil.NormalizeWire(raw)
 	return s.srv.QueueSubmission(context.Background(), s.userID, s.orgID, raw, s.from, s.rcpts)
+}
+
+// ---- DNSBL + per-IP connection cap (fix-list item 19) ----
+
+var dnsblZones = []string{"zen.spamhaus.org", "bl.spamcop.net"}
+
+// dnsblLookup is injectable for tests.
+var dnsblLookup = func(ctx context.Context, fqdn string) ([]net.IP, error) {
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, fqdn)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+	return ips, nil
+}
+
+type dnsblEntry struct {
+	hit   string
+	until time.Time
+}
+
+var (
+	dnsblMu    sync.Mutex
+	dnsblCache = map[string]dnsblEntry{}
+)
+
+// MalwareHook: optional deployment-side scanner; true = malware found.
+var MalwareHook func(ctx context.Context, raw []byte) bool
+
+// SetMalwareHook wires a scanner (nil disables — the default).
+func SetMalwareHook(hook func(ctx context.Context, raw []byte) bool) { MalwareHook = hook }
+
+func dnsblHit(ctx context.Context, ip net.IP) string {
+	key := ip.String()
+	dnsblMu.Lock()
+	if e, ok := dnsblCache[key]; ok && time.Now().Before(e.until) {
+		dnsblMu.Unlock()
+		return e.hit
+	}
+	dnsblMu.Unlock()
+	hit := ""
+	if v4 := ip.To4(); v4 != nil {
+		parts := strings.Split(v4.String(), ".")
+		for _, zone := range dnsblZones {
+			fqdn := parts[3] + "." + parts[2] + "." + parts[1] + "." + parts[0] + "." + zone
+			lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			addrs, err := dnsblLookup(lctx, fqdn)
+			cancel()
+			if err == nil && len(addrs) > 0 {
+				hit = zone
+				break
+			}
+		}
+	}
+	dnsblMu.Lock()
+	dnsblCache[key] = dnsblEntry{hit: hit, until: time.Now().Add(10 * time.Minute)}
+	dnsblMu.Unlock()
+	return hit
+}
+
+// per-IP concurrent MX connections (the global cap already exists —
+// limitConns; this adds the per-source fairness cap).
+var (
+	perIPMu     sync.Mutex
+	perIPConns  = map[string]int{}
+)
+
+const maxConnsPerIP = 20
+
+func acquireConn(ip string) bool {
+	perIPMu.Lock()
+	defer perIPMu.Unlock()
+	if perIPConns[ip] >= maxConnsPerIP {
+		return false
+	}
+	perIPConns[ip]++
+	return true
+}
+
+func releaseConn(ip string) {
+	perIPMu.Lock()
+	defer perIPMu.Unlock()
+	perIPConns[ip]--
+	if perIPConns[ip] <= 0 {
+		delete(perIPConns, ip)
+	}
 }
