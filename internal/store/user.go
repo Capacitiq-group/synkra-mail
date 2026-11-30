@@ -243,11 +243,21 @@ func RecordLoginAttempt(ctx context.Context, q Querier, email, ip string, ok boo
 	_, _ = q.Exec(ctx, `insert into mail.login_attempt (email, ip, ok) values ($1,$2,$3)`, optText(email), optText(ip), ok)
 }
 
-// CountFailedLoginsByEmail: failures of one identity inside the window.
-func CountFailedLoginsByEmail(ctx context.Context, q Querier, email string, window string) (int, error) {
+// CountFailedLoginsForLogin counts (identity, source) failures inside the
+// window (fix-list v2 N15/N17: the old e-mail-only count let anyone lock a
+// victim out of web, IMAP and SMTP by sending bad passwords from any IP —
+// the lockout is a weapon only if it needs the victim's own network to trip).
+// An empty ip keeps the e-mail-only behaviour (callers without a peer addr).
+func CountFailedLoginsForLogin(ctx context.Context, q Querier, email, ip, window string) (int, error) {
 	var n int
-	err := q.QueryRow(ctx, `select count(*) from mail.login_attempt
-		where ok=false and created_at > now() - $1::interval and email=$2`, window, optText(email)).Scan(&n)
+	var err error
+	if ip == "" {
+		err = q.QueryRow(ctx, `select count(*) from mail.login_attempt
+			where ok=false and created_at > now() - $1::interval and email=$2`, window, optText(email)).Scan(&n)
+	} else {
+		err = q.QueryRow(ctx, `select count(*) from mail.login_attempt
+			where ok=false and created_at > now() - $1::interval and email=$2 and ip=$3`, window, optText(email), ip).Scan(&n)
+	}
 	if err != nil && errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}

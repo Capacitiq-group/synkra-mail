@@ -98,7 +98,10 @@ func (s *Service) Login(ctx context.Context, email, password, ip, userAgent, tot
 	if ip != "" && ipFails >= s.Cfg.HTTP.LoginIPMaxFails {
 		return nil, "", ErrRateLimited
 	}
-	fails, err := store.CountFailedLoginsByEmail(ctx, s.Store.Pool, email, window)
+	// Fix-list v2 N15: the account lockout counts this identity's failures
+	// FROM THIS SOURCE — other people's failures can no longer lock a victim
+	// out (the per-IP soft gate above still suppresses spraying).
+	fails, err := store.CountFailedLoginsForLogin(ctx, s.Store.Pool, email, ip, window)
 	if err != nil {
 		return nil, "", err
 	}
@@ -332,7 +335,7 @@ func (s *Service) AuthenticateAppPassword(ctx context.Context, username, secret,
 	if err != nil {
 		return nil, nil, err
 	}
-	fails, err := store.CountFailedLoginsByEmail(ctx, s.Store.Pool, username, window)
+	fails, err := store.CountFailedLoginsForLogin(ctx, s.Store.Pool, username, ip, window)
 	if err != nil {
 		return nil, nil, err
 	}

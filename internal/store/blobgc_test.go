@@ -161,3 +161,34 @@ func TestTenancyCompositeConstraints(t *testing.T) {
 		t.Fatalf("same-tenant message rejected: %v", err)
 	}
 }
+
+// Fix-list v2 N15: the account lockout counts (email, ip) pairs — another
+// source's failures must never lock a victim out.
+func TestV2N15LockoutIsPerSourceIP(t *testing.T) {
+	ctx := context.Background()
+	if url := os.Getenv("SYNKRA_MAIL_TEST_URL"); url == "" {
+		t.Skip("SYNKRA_MAIL_TEST_URL not set")
+	}
+	pool, err := pgxpool.New(ctx, os.Getenv("SYNKRA_MAIL_TEST_URL"))
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	defer pool.Close()
+
+	victim := "victim-" + uuid.NewString()[:8] + "@test"
+	for i := 0; i < 6; i++ {
+		RecordLoginAttempt(ctx, pool, victim, "203.0.113.77", false)
+	}
+	pair, err := CountFailedLoginsForLogin(ctx, pool, victim, "203.0.113.77", "10 minutes")
+	if err != nil || pair != 6 {
+		t.Fatalf("attacker pair count = %d err=%v (want 6)", pair, err)
+	}
+	victimView, err := CountFailedLoginsForLogin(ctx, pool, victim, "198.51.100.9", "10 minutes")
+	if err != nil || victimView != 0 {
+		t.Fatalf("victim must see 0 failures from own IP, got %d err=%v", victimView, err)
+	}
+	noIP, err := CountFailedLoginsForLogin(ctx, pool, victim, "", "10 minutes")
+	if err != nil || noIP != 6 {
+		t.Fatalf("no-ip fallback = %d err=%v (want 6)", noIP, err)
+	}
+}
