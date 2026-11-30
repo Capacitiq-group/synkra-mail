@@ -8,6 +8,7 @@ package trackingd
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io"
 	netliburl "net/url"
 	"net/http"
@@ -117,5 +118,58 @@ func TestUnsubscribePOSTOnly(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/u/"+token+"?s="+sig, nil))
 	if rec.Code == 200 || strings.Contains(rec.Body.String(), "<h1>Unsubscribed") {
 		t.Fatalf("failed core write must not claim success: code=%d", rec.Code)
+	}
+}
+
+// Fix-list item 28: pixel replay dedupe + per-client rate limit, and the
+// ipHash salt is per-deployment instead of the hardcoded "ip-salt-v1".
+func TestPixelDedupeAndRateLimit(t *testing.T) {
+	svc := New("http://core.example/ignored", []byte("test-secret"))
+	l := svc.events
+
+	// Same pixel: one event, replays dropped.
+	if !l.allow("open:p1", "198.51.100.9") {
+		t.Fatal("first open must post")
+	}
+	for i := 0; i < 5; i++ {
+		if l.allow("open:p1", "198.51.100.9") {
+			t.Fatal("pixel replay must be deduped")
+		}
+	}
+
+	// Per-IP budget (fresh limiter): distinct keys from one client stop at
+	// the cap; the first open above already used this IP's budget in `l`.
+	l2 := newEventLimiter()
+	limit := l2.perIP
+	ok := 0
+	for i := 0; i < limit+10; i++ {
+		if l2.allow(fmt.Sprintf("click:k%d|http://x", i), "198.51.100.9") {
+			ok++
+		}
+	}
+	if ok != limit {
+		t.Fatalf("per-IP events = %d, want %d", ok, limit)
+	}
+
+	// A different client is not throttled by the first one's budget.
+	if !l2.allow("open:p2", "203.0.113.5") {
+		t.Fatal("second client must be independent")
+	}
+
+	// ipHash: per-deployment salt (two secrets → different hashes for the
+	// same IP), and no X-Forwarded-For trust without TrustedProxy.
+	r := httptest.NewRequest(http.MethodGet, "/o/x.gif", nil)
+	r.Header.Set("X-Forwarded-For", "203.0.113.77")
+	a := svc.ipHash(svc.clientIP(r))
+	other := New("http://core.example/ignored", []byte("another-deployment-secret")).ipHash(svc.clientIP(r))
+	if a == "" || a == other {
+		t.Fatalf("ipHash must differ per deployment secret: %q vs %q", a, other)
+	}
+	if svc.clientIP(r) == "203.0.113.77" {
+		t.Fatal("X-Forwarded-For must be ignored without TrustedProxy")
+	}
+	svc.TrustedProxy = true
+	if svc.clientIP(r) != "203.0.113.77" {
+		t.Fatalf("behind a trusted proxy the rightmost hop is used, got %q", svc.clientIP(r))
 	}
 }

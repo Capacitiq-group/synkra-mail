@@ -20,6 +20,7 @@ func main() {
 	// Fix-list item 2: CoreBaseURL qualifies the scheme — "127.0.0.1:8080/api/..."
 	// made http.NewRequest fail and every open/click/unsubscribe was lost.
 	svc := trackingd.New(cfg.CoreBaseURL()+"/api/v1/internal/tracking/events", []byte(cfg.TrackingSecret))
+	svc.TrustedProxy = cfg.TrustedProxy // fix-list item 28
 	srv := &http.Server{
 		Addr:              cfg.TrackerAddr,
 		Handler:           svc.Routes(),

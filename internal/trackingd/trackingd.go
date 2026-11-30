@@ -19,9 +19,11 @@ import (
 	"github.com/google/uuid"
 	"html"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -36,6 +38,12 @@ type Service struct {
 	CoreInternalURL string // e.g. http://127.0.0.1:8080/api/v1/internal/tracking/events
 	Secret          []byte
 	HTTP            *http.Client
+	// TrustedProxy: the deployment runs behind a proxy we control, so proxy
+	// IP headers are usable (fix-list item 28).
+	TrustedProxy bool
+	// ipSalt derives from Secret (lazily); events gates the event posts.
+	ipSalt string
+	events *eventLimiter
 }
 
 func New(coreInternalURL string, secret []byte) *Service {
@@ -43,6 +51,7 @@ func New(coreInternalURL string, secret []byte) *Service {
 		CoreInternalURL: coreInternalURL,
 		Secret:          secret,
 		HTTP:            &http.Client{Timeout: 5 * time.Second},
+		events:          newEventLimiter(),
 	}
 }
 
@@ -60,6 +69,9 @@ func (s *Service) Routes() http.Handler {
 	return r
 }
 
+// handleOpen / handleClick: event posts are deduped and rate-limited at the
+// tracker (fix-list item 28) — a replayed pixel URL used to spawn an
+// unbounded goroutine per request and flood open_event.
 func (s *Service) handleOpen(w http.ResponseWriter, r *http.Request) {
 	pixel := chi.URLParam(r, "pixel")
 	sig := r.URL.Query().Get("s")
@@ -67,8 +79,11 @@ func (s *Service) handleOpen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad signature", http.StatusForbidden)
 		return
 	}
-	// Fire-and-forget: the pixel must never block on core availability.
-	go s.postEvent("open", pixel, clientFamily(r.UserAgent()), ipHash(r))
+	ip := s.clientIP(r)
+	if s.events.allow("open:"+pixel, ip) {
+		// Fire-and-forget: the pixel must never block on core availability.
+		go s.postEvent("open", pixel, clientFamily(r.UserAgent()), s.ipHash(ip))
+	}
 	w.Header().Set("Content-Type", "image/gif")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	_, _ = w.Write([]byte(pixelGIF))
@@ -94,7 +109,10 @@ func (s *Service) handleClick(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad target scheme", http.StatusBadRequest)
 		return
 	}
-	go s.postEvent("click", link, clientFamily(r.UserAgent()), ipHash(r))
+	ip := s.clientIP(r)
+	if s.events.allow("click:"+link+"|"+t, ip) {
+		go s.postEvent("click", link, clientFamily(r.UserAgent()), s.ipHash(ip))
+	}
 	http.Redirect(w, r, t, http.StatusFound)
 }
 
@@ -239,14 +257,90 @@ func firstToken(s string) string {
 }
 
 // ipHash: salted hash, never the raw IP (Section 9.3).
-func ipHash(r *http.Request) string {
-	ip := r.Header.Get("X-Forwarded-For")
+// Fix-list item 28: the salt derives from the deployment secret (the old
+// "ip-salt-v1" constant let anyone re-link hashes across deployments), and
+// the IP comes from the same trusted-proxy logic as the core API — the raw
+// client-controlled X-Forwarded-For first entry was spoofable.
+func (s *Service) ipHash(ip string) string {
 	if ip == "" {
-		ip = r.RemoteAddr
+		return ""
 	}
-	return shortHash(ip)
+	if s.ipSalt == "" {
+		s.ipSalt = krypto.HMACSign(s.Secret, "ip-salt-v2")
+	}
+	return krypto.HMACSign([]byte(s.ipSalt), ip)[:16]
 }
 
-func shortHash(s string) string {
-	return krypto.HMACSign([]byte("ip-salt-v1"), s)[:16]
+// clientIP mirrors the core API's remoteIP rule: X-Real-IP / the rightmost
+// X-Forwarded-For entry are trusted only when the deployment runs behind a
+// trusted proxy (fix-list item 28); otherwise the socket address.
+func (s *Service) clientIP(r *http.Request) string {
+	if s.TrustedProxy {
+		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
+			if net.ParseIP(real) != nil {
+				return real
+			}
+		}
+		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+			parts := strings.Split(fwd, ",")
+			candidate := strings.TrimSpace(parts[len(parts)-1])
+			if ip := net.ParseIP(candidate); ip != nil && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsUnspecified() {
+				return candidate
+			}
+		}
+	}
+	host := r.RemoteAddr
+	if i := strings.LastIndex(host, ":"); i > 0 {
+		return host[:i]
+	}
+	return host
+}
+
+// eventLimiter: per-pixel/link dedupe + per-client rate limit (fix-list
+// item 28). Maps are bounded by a sweep so replay floods cannot grow memory.
+type eventLimiter struct {
+	mu     sync.Mutex
+	seen   map[string]time.Time // "open:<pixel>" | "click:<link|target>" → last post
+	hits   map[string]int       // client IP → events in the current window
+	window time.Duration
+	perIP  int
+	tick   int
+}
+
+func newEventLimiter() *eventLimiter {
+	return &eventLimiter{
+		seen:   map[string]time.Time{},
+		hits:   map[string]int{},
+		window: 10 * time.Second,
+		perIP:  60,
+	}
+}
+
+// allow reports whether the event should be posted: false when the same
+// open/click was just recorded (duplicate fetches from preview panes and
+// scanners) or when the client exceeded its small per-window budget.
+func (l *eventLimiter) allow(key, ip string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.tick++
+	if l.tick%10_000 == 0 { // bounded-memory sweep
+		for k, t := range l.seen {
+			if now.Sub(t) > l.window {
+				delete(l.seen, k)
+			}
+		}
+		for k := range l.hits {
+			delete(l.hits, k)
+		}
+	}
+	if t, ok := l.seen[key]; ok && now.Sub(t) < 60*time.Second {
+		return false
+	}
+	if l.hits[ip] >= l.perIP {
+		return false
+	}
+	l.seen[key] = now
+	l.hits[ip]++
+	return true
 }

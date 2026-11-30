@@ -296,6 +296,7 @@ func main() {
 
 	if roles["tracker"] {
 		tracker := trackingd.New(cfg.CoreBaseURL()+"/api/v1/internal/tracking/events", []byte(cfg.TrackingSecret))
+		tracker.TrustedProxy = cfg.TrustedProxy // fix-list item 28
 		httpT := &http.Server{
 			Addr:              cfg.TrackerAddr,
 			Handler:           tracker.Routes(),
