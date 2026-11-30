@@ -59,12 +59,16 @@ func TestValidateProdGuards(t *testing.T) {
 			t.Fatalf("%s must be refused in prod, got %v", what, err)
 		}
 	}
-	c := base(); c.Registrar.APIKey = ""
+	c := base()
+	c.Registrar.APIKey = ""
 	assertErr(t, c, "dry-run registrar")
-	c = base(); c.Paystack.SecretKey = ""
+	c = base()
+	c.Paystack.SecretKey = ""
 	assertErr(t, c, "missing Paystack key")
-	c = base(); c.S3.Endpoint = "http://objects.example:9000"
+	c = base()
+	c.S3.Endpoint = "http://objects.example:9000"
 	assertErr(t, c, "http S3 endpoint")
-	c = base(); c.DB.URL = "postgres://u:p@127.0.0.1:5432/db"
+	c = base()
+	c.DB.URL = "postgres://u:p@127.0.0.1:5432/db"
 	assertErr(t, c, "DB URL without sslmode")
 }

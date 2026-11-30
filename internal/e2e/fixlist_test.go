@@ -5,15 +5,15 @@ package e2e
 // impersonated sessions, and the EPP step-up is throttled.
 
 import (
-	"fmt"
-	"io"
 	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"github.com/google/uuid"
+	"io"
 	"net/http"
 	"strings"
 	"synkra.email/mail/internal/krypto"
