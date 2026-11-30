@@ -619,3 +619,61 @@ func TestV2N3CrossTenantAddressRefused(t *testing.T) {
 		t.Fatalf("own-org group refused: %d %v", st, resp2)
 	}
 }
+
+// Fix-list v2 N4+N11: role-hierarchy matrix — admins cannot act on owners,
+// role changes are owner-only, the last owner cannot be demoted.
+func TestV2N4RoleHierarchyMatrix(t *testing.T) {
+	s := boot(t)
+	orgA, _, loginA, pwA := s.provisionTenant(t, "rh")
+	owner := s.login(t, loginA, pwA)
+
+	// Invite a member, promote to admin.
+	memberEmail := "member-" + orgA.ID.String()[:8] + "@" + s.cfg.PlatformDomain
+	st, _, _ := s.apiReq(t, "POST", "/api/v1/users/invite", owner, map[string]string{
+		"email": memberEmail, "display_name": "Member", "password": "MemberPassw0rd!",
+	}, nil)
+	if st != 200 && st != 201 {
+		t.Fatalf("invite: %d", st)
+	}
+	// Find the new user id (store lookup).
+	memUser, err := store.GetUserByEmail(context.Background(), s.st.Pool, memberEmail)
+	if err != nil {
+		t.Fatalf("invited user: %v", err)
+	}
+	// Promote to admin.
+	st, _, _ = s.apiReq(t, "PATCH", "/api/v1/org/users/"+memUser.ID.String(), owner,
+		map[string]string{"role": "admin"}, nil)
+	if st != 200 {
+		t.Fatalf("promote to admin: %d", st)
+	}
+	admin := s.login(t, memberEmail, "MemberPassw0rd!")
+
+	// N11: admin suspending the owner → 403.
+	var ownerID string
+	if err := s.st.Pool.QueryRow(context.Background(),
+		`select id::text from mail."user" where org_id=$1 and role='owner'`, orgA.ID).Scan(&ownerID); err != nil {
+		t.Fatalf("owner id: %v", err)
+	}
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/org/users/"+ownerID+"/suspend", admin, map[string]string{}, nil)
+	if st != 403 {
+		t.Fatalf("admin suspend owner must be 403, got %d", st)
+	}
+	// N4: admin changing a role (own role to owner!) → 403.
+	st, _, _ = s.apiReq(t, "PATCH", "/api/v1/org/users/"+memUser.ID.String(), admin,
+		map[string]string{"role": "owner"}, nil)
+	if st != 403 {
+		t.Fatalf("admin role change must be 403, got %d", st)
+	}
+	// N4: owner demoting the LAST owner (self) → 409.
+	st, _, _ = s.apiReq(t, "PATCH", "/api/v1/org/users/"+ownerID, owner,
+		map[string]string{"role": "member"}, nil)
+	if st != 409 {
+		t.Fatalf("last-owner demotion must be 409, got %d", st)
+	}
+	// Control: owner demoting the admin back to member → 200.
+	st, _, _ = s.apiReq(t, "PATCH", "/api/v1/org/users/"+memUser.ID.String(), owner,
+		map[string]string{"role": "member"}, nil)
+	if st != 200 {
+		t.Fatalf("owner role change refused: %d", st)
+	}
+}

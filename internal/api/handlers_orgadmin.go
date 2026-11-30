@@ -121,7 +121,7 @@ func (s *Server) handlePatchOrgUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "org admin only")
 		return
 	}
-	_, uid, ok := s.orgUserTarget(w, r, ac)
+	target, uid, ok := s.orgUserTarget(w, r, ac)
 	if !ok {
 		return
 	}
@@ -135,6 +135,21 @@ func (s *Server) handlePatchOrgUser(w http.ResponseWriter, r *http.Request) {
 	}
 	// Department arrives as a typed id ("dep_<uuid>"); the store layer takes
 	// the bare uuid ("" = clear).
+	// Fix-list v2 N4: role changes are owner-only, the last owner can never
+	// be demoted, and (via orgUserTarget) an admin cannot touch an owner.
+	if req.Role != nil && *req.Role != "" && target.Role != *req.Role {
+		if ac.User.Role != "owner" {
+			writeError(w, http.StatusForbidden, "forbidden", "only owners may change roles")
+			return
+		}
+		if target.Role == "owner" && *req.Role != "owner" {
+			n, cerr := store.CountOrgOwners(r.Context(), s.Store.Pool, ac.User.OrgID)
+			if cerr == nil && n <= 1 {
+				writeError(w, http.StatusConflict, "last_owner", "cannot demote the last owner")
+				return
+			}
+		}
+	}
 	var depBare *string
 	if req.DepartmentID != nil && *req.DepartmentID != "" {
 		depID, pok := parseIDParam(*req.DepartmentID, ids.Department)

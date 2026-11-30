@@ -54,6 +54,21 @@ func (s *Server) handleListOrgUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
 
+// roleRank orders the org role hierarchy (fix-list v2 N11): owner > admin >
+// member. Actions against a higher-ranked user are refused — an admin can
+// no longer suspend, offboard, reset or re-role an owner.
+func roleRank(role string) int {
+	switch role {
+	case "owner":
+		return 3
+	case "admin":
+		return 2
+	case "member":
+		return 1
+	}
+	return 0
+}
+
 func (s *Server) orgUserTarget(w http.ResponseWriter, r *http.Request, ac *authn.AuthContext) (*model.User, uuid.UUID, bool) {
 	uid, ok := parseIDParam(chi.URLParam(r, "id"), ids.User)
 	if !ok {
@@ -63,6 +78,10 @@ func (s *Server) orgUserTarget(w http.ResponseWriter, r *http.Request, ac *authn
 	target, err := store.GetUser(r.Context(), s.Store.Pool, uid)
 	if err != nil || target.OrgID != ac.User.OrgID {
 		writeError(w, http.StatusNotFound, "not_found", "no such user in this organisation")
+		return nil, uuid.Nil, false
+	}
+	if roleRank(ac.User.Role) < roleRank(target.Role) {
+		writeError(w, http.StatusForbidden, "forbidden", "insufficient role to act on this user")
 		return nil, uuid.Nil, false
 	}
 	return target, uid, true

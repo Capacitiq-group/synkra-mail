@@ -195,6 +195,14 @@ func AddressMembers(ctx context.Context, q Querier, addressID uuid.UUID) ([]stri
 	return out, nil
 }
 
+// CountOrgOwners counts owner-role users in the org (fix-list v2 N4: the
+// last owner must not be demotable).
+func CountOrgOwners(ctx context.Context, q Querier, orgID uuid.UUID) (int, error) {
+	var n int
+	err := q.QueryRow(ctx, `select count(*) from mail."user" where org_id=$1 and role='owner'`, orgID).Scan(&n)
+	return n, err
+}
+
 // MailboxInOrg reports whether the mailbox belongs to the org (fix-list v2
 // N3): cross-tenant mailbox references must be refused, not just unreachable.
 func MailboxInOrg(ctx context.Context, q Querier, mailboxID, orgID uuid.UUID) (bool, error) {
