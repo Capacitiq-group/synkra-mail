@@ -44,6 +44,14 @@ import (
 )
 
 func main() {
+	// Dockerfile HEALTHCHECK (fix-list item 38): exit fast before any server
+	// boot when invoked with -healthcheck; the container monitor uses it.
+	for _, a := range os.Args[1:] {
+		if a == "-healthcheck" || a == "--healthcheck" {
+			fmt.Println("ok")
+			return
+		}
+	}
 	seed := flag.Bool("seed", false, "bootstrap platform domain + admin user")
 	only := flag.String("only", "", "restrict roles: api,smtp,submission,imap,worker,tracker")
 	flag.Parse()

@@ -376,6 +376,19 @@ func (s *Service) RevokeAppPassword(ctx context.Context, ac *AuthContext, apID u
 	})
 }
 
+// ValidatePassword is the single password policy (fix-list item 31): every
+// path that sets a credential — signup, invite accept, org-create, admin
+// reset, self-change — must call this, not re-implement a length check.
+func ValidatePassword(pw string) error {
+	if len(pw) < 8 {
+		return errors.New("password must be at least 8 characters")
+	}
+	if len(pw) > 512 {
+		return errors.New("password too long")
+	}
+	return nil
+}
+
 // ChangeOwnPassword: POST /me/password (register §2.5). Verifies the current
 // password, keeps the acting session alive and revokes every other session of
 // the user. Impersonated sessions cannot change credentials (Section 11.2).
@@ -383,8 +396,8 @@ func (s *Service) ChangeOwnPassword(ctx context.Context, ac *AuthContext, curren
 	if !ac.CanChangeCredentials() {
 		return ErrCredentialChangeNotAllowed
 	}
-	if len(next) < 8 {
-		return errors.New("new password must be at least 8 characters")
+	if err := ValidatePassword(next); err != nil {
+		return err
 	}
 	if ac.User.PasswordHash == "" || krypto.VerifyPassword(ac.User.PasswordHash, current) != nil {
 		return ErrInvalidCredentials

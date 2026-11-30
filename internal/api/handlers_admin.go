@@ -300,6 +300,12 @@ func (s *Server) handleAdminImpersonate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_credentials", "bad user_id")
 		return
 	}
+	// Fix-list item 34: an impersonation without a reason defeats the audit
+	// trail — the audit log column would just hold the empty string.
+	if strings.TrimSpace(req.Reason) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "impersonation requires a reason")
+		return
+	}
 	token, err := s.Auth.Impersonate(r.Context(), ac.User, uid, req.Reason, s.remoteIP(r), r.UserAgent())
 	if err != nil {
 		mapError(w, err)

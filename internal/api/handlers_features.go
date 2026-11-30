@@ -16,6 +16,7 @@ import (
 
 	"synkra.email/mail/internal/authn"
 	"synkra.email/mail/internal/ids"
+	"synkra.email/mail/internal/model"
 	"synkra.email/mail/internal/krypto"
 	"synkra.email/mail/internal/store"
 )

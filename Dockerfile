@@ -18,6 +18,7 @@ WORKDIR /app
 COPY --from=build /out/maild /out/tracker /usr/local/bin/
 COPY migrations/ /app/migrations/
 USER synkra
-EXPOSE 8000 25 587 993 8081
+EXPOSE 25 587 993 8080 8081
 # maild reads SYNKRA_MAIL_ROLES (comma-separated); default runs every role.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD /usr/local/bin/maild -healthcheck || exit 1
 ENTRYPOINT ["/usr/local/bin/maild"]

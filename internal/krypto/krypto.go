@@ -1,6 +1,7 @@
 package krypto
 
 import (
+	"os"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -156,7 +157,11 @@ func SealedString(key []byte, plaintext string) (string, error) {
 
 func OpenSealedString(key []byte, sealed string) (string, error) {
 	if !strings.HasPrefix(sealed, sealPrefix) {
-		// Legacy plaintext row (pre-hardening dev data). Prod refuses.
+		// Legacy plaintext row (pre-hardening dev data). Prod refuses (fix-list
+		// item 35): a silently-returned plaintext row defeats the encryption.
+		if os.Getenv("SYNKRA_MAIL_ENV") == "prod" {
+			return "", errors.New("refusing legacy plaintext secret in prod; re-seal the row")
+		}
 		return sealed, nil
 	}
 	if len(key) == 0 {

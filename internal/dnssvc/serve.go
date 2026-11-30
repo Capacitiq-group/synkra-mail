@@ -385,8 +385,24 @@ type bucket struct {
 }
 
 type rrlState struct {
-	mu      sync.Mutex
-	buckets map[string]*bucket
+	mu        sync.Mutex
+	buckets   map[string]*bucket
+	lastPrune time.Time
+}
+
+// rrlPrune (fix-list item 32): the RRL map grows one entry per spoofed
+// source IP and was never pruned — a flood grew memory unboundedly. Sweep at
+// most once a minute.
+func (s *Server) rrlPrune() {
+	if time.Since(s.rrl.lastPrune) < time.Minute {
+		return
+	}
+	s.rrl.mu.Lock()
+	defer s.rrl.mu.Unlock()
+	if len(s.rrl.buckets) > 4096 {
+		s.rrl.buckets = map[string]*bucket{}
+	}
+	s.rrl.lastPrune = time.Now()
 }
 
 func (s *Server) rrlAllow(addr net.Addr) bool {
@@ -396,6 +412,7 @@ func (s *Server) rrlAllow(addr net.Addr) bool {
 	} else {
 		return true
 	}
+	s.rrlPrune()
 	s.rrl.mu.Lock()
 	defer s.rrl.mu.Unlock()
 	if s.rrl.buckets == nil {
