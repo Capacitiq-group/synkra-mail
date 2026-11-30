@@ -524,12 +524,32 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such webhook")
 		return
 	}
+	// Fix-list item 29: the old handler only read the hook and answered
+	// "queued": true — nothing was ever enqueued. Record a real delivery
+	// event (the fan-out row carries an FK to it) and queue the ping; the
+	// worker POSTs it with the same HMAC signature as production events.
 	payload, _ := json.Marshal(map[string]any{
 		"event": "test", "org_id": ac.User.OrgID, "message_id": nil,
 		"sent_at": time.Now().UTC(),
 	})
+	var queued int
+	err = s.Store.WithTx(r.Context(), func(tx store.Tx) error {
+		ev := &model.DeliveryEvent{ID: uuid.New(), OrgID: ac.User.OrgID, State: "webhook_test",
+			Detail: []byte(`{"source":"test-ping"}`), OccurredAt: time.Now().UTC()}
+		if err := store.RecordDeliveryEvent(r.Context(), tx, ev); err != nil {
+			return err
+		}
+		queued = 1
+		return store.QueueWebhookDelivery(r.Context(), tx, &store.WebhookDelivery{
+			ID: uuid.New(), WebhookID: hook.ID, EventID: ev.ID, Payload: payload,
+		})
+	})
+	if err != nil {
+		mapError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"queued": true,
+		"queued": queued == 1,
 		"note":   "the test ping is delivered by the worker with X-Synkra-Signature: sha256=<hmac of the body with your secret>",
 		"body":   json.RawMessage(payload),
 	})
