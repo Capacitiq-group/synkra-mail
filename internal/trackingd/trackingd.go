@@ -17,6 +17,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"github.com/google/uuid"
+	"html"
 	"log"
 	"net/http"
 	"net/url"
@@ -100,6 +101,12 @@ func (s *Service) handleClick(w http.ResponseWriter, r *http.Request) {
 // handleUnsubscribe: one-click list unsubscribe (register §12e). The token is
 // HMAC-signed by the core; the tracker verifies and forwards without holding
 // database credentials, then answers with a plain HTML page.
+//
+// Fix-list item 27: mail scanners and link expanders fire GETs; a GET must
+// never unsubscribe anyone (RFC 8058 5: the automatic action is POST only).
+// GET renders a confirmation page with a POST form; POST performs the
+// unsubscribe — and the success page says "Unsubscribed" only when the core
+// actually confirmed the suppression write.
 func (s *Service) handleUnsubscribe(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
 	sig := r.URL.Query().Get("s")
@@ -108,15 +115,37 @@ func (s *Service) handleUnsubscribe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad signature", http.StatusForbidden)
 		return
 	}
-	go s.postUnsubscribe(orgID, mailboxID, rcpt)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if r.Method != http.MethodPost {
+		// Confirmation page: the human clicks "Confirm unsubscribe"; scanners
+		// stop here. The form posts the same signed URL (RFC 8058 style).
+		_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>Confirm unsubscribe</title></head>" +
+			"<body style=\"font-family:sans-serif;max-width:28rem;margin:4rem auto\">" +
+			"<h1>Confirm unsubscribe</h1><p>Do you want to stop receiving this mailing list at <b>" +
+			html.EscapeString(rcpt) + "</b>?</p>" +
+			"<form method=\"post\" action=\"" + html.EscapeString(r.URL.Path) + "?s=" + html.EscapeString(sig) + "\">" +
+			"<button type=\"submit\">Confirm unsubscribe</button></form>" +
+			"<p>If you did not request this, ignore this page.</p></body></html>"))
+		return
+	}
+	if !s.postUnsubscribe(orgID, mailboxID, rcpt) {
+		// The suppression was NOT written: never claim success.
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>Try again</title></head>" +
+			"<body style=\"font-family:sans-serif;max-width:28rem;margin:4rem auto\">" +
+			"<h1>Not unsubscribed yet</h1><p>We could not record the request. " +
+			"Please try again in a moment.</p></body></html>"))
+		return
+	}
 	_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>Unsubscribed</title></head>" +
 		"<body style=\"font-family:sans-serif;max-width:28rem;margin:4rem auto\">" +
 		"<h1>Unsubscribed</h1><p>This address has been removed from the mailing list. " +
 		"We are sorry to see you go.</p></body></html>"))
 }
 
-func (s *Service) postUnsubscribe(orgID, mailboxID uuid.UUID, rcpt string) {
+// postUnsubscribe forwards the signed suppression request to the core and
+// reports whether the core CONFIRMED the write (fix-list item 27).
+func (s *Service) postUnsubscribe(orgID, mailboxID uuid.UUID, rcpt string) bool {
 	payload := map[string]any{
 		"kind":       "unsubscribe",
 		"org_id":     orgID.String(),
@@ -129,7 +158,7 @@ func (s *Service) postUnsubscribe(orgID, mailboxID uuid.UUID, rcpt string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.CoreInternalURL, bytes.NewReader(body))
 	if err != nil {
 		log.Printf("[tracker] unsubscribe request build: %v", err)
-		return
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Synkra-Tracker-Signature", krypto.HMACSign([]byte(s.Secret), string(body)))
@@ -138,12 +167,14 @@ func (s *Service) postUnsubscribe(orgID, mailboxID uuid.UUID, rcpt string) {
 		// A swallowed error here means the user believes they unsubscribed
 		// but the suppression was never written (audit sweep: silent failures).
 		log.Printf("[tracker] unsubscribe post: %v", err)
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		log.Printf("[tracker] unsubscribe post rejected: status=%d", resp.StatusCode)
+		return false
 	}
+	return true
 }
 
 // postEvent signs and posts the event to the core internal endpoint.
