@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"synkra.email/mail/internal/ids"
+	"synkra.email/mail/internal/model"
+	"synkra.email/mail/internal/store"
 )
 
 func TestRegistrarRoutesRequireOrgAdmin(t *testing.T) {
@@ -439,4 +441,31 @@ func parseUUID(t *testing.T, typed string) uuid.UUID {
 		t.Fatalf("uuid: %v", err)
 	}
 	return uid
+}
+
+// Fix-list item 22: a retry after a partial multi-recipient failure must not
+// duplicate mail in the mailboxes that already accepted the message. The
+// (mailbox_id, message_id) unique index makes the re-DELIVER a no-op.
+func TestFix22DataRetryDedupe(t *testing.T) {
+	s := boot(t)
+	_, user, _, _ := s.provisionTenant(t, "dedupe")
+	primary, err := s.primaryAddressFor(user)
+	if err != nil {
+		t.Fatalf("primary: %v", err)
+	}
+
+	data := "Message-ID: <fix22-retry@example.net>\r\nSubject: fix22\r\n\r\nretry body"
+	for i := 0; i < 2; i++ {
+		code, derr := smtpDialogue(s.smtpAddr, "peer@example.net", primary, data)
+		if derr != nil || code != 250 {
+			t.Fatalf("delivery %d: code=%d err=%v", i, code, derr)
+		}
+	}
+
+	mb, _ := s.ownMailbox(user)
+	inbox, _ := store.GetFolderBySpecialUse(context.Background(), s.st.Pool, mb.ID, model.FolderInbox)
+	items, _ := store.ListItems(context.Background(), s.st.Pool, inbox.ID, 0, 0xffffffff)
+	if len(items) != 1 {
+		t.Fatalf("inbox after retry: %d items, want 1 (dedupe failed)", len(items))
+	}
 }

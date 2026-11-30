@@ -379,6 +379,7 @@ func (d *Deps) storeMessageOpts(ctx context.Context, raw []byte, envFrom string,
 		flags = append(flags, model.FlagSeen)
 	}
 	var uid uint32
+	var dup bool
 	err = d.Store.WithTx(ctx, func(tx store.Tx) error {
 		subjNorm := mimeutil.NormalizeSubject(parsed.Subject)
 		threadID, terr := store.FindOrCreateThread(ctx, tx, mb.OrgID, parsed.Refs, parsed.InReplyTo, subjNorm)
@@ -388,6 +389,15 @@ func (d *Deps) storeMessageOpts(ctx context.Context, raw []byte, envFrom string,
 		msg.ThreadID = &threadID
 		_, uid, err = store.InsertMessage(ctx, tx, msg, folder.ID, flags)
 		if err != nil {
+			// Fix-list item 22: a retry after a partial multi-recipient
+			// failure re-DELIVERs to mailboxes that already accepted the
+			// message. The (mailbox, message_id) unique index turns that
+			// into a no-op instead of a second copy. Bail with a sentinel —
+			// the tx is aborted, the re-lookup must run on the pool.
+			if store.IsUniqueViolation(err, "message_inbound_msgid_uq") && parsed.MessageID != "" {
+				dup = true
+				return store.ErrDuplicateInbound
+			}
 			return err
 		}
 		for _, a := range parsed.Attachments {
@@ -406,6 +416,12 @@ func (d *Deps) storeMessageOpts(ctx context.Context, raw []byte, envFrom string,
 		return nil
 	})
 	if err != nil {
+		if dup {
+			var ex model.Message
+			if qerr := store.GetInboundByMsgID(ctx, d.Store.Pool, mb.ID, parsed.MessageID, &ex); qerr == nil {
+				return &Result{MessageID: ex.ID, MailboxID: mb.ID, FolderID: folder.ID, SpamScore: float64(ex.SpamScore)}, nil
+			}
+		}
 		return nil, &SMTPError{Code: 451, Message: "4.3.0 store failed"}
 	}
 	// Autoresponder (register §12c): window + one-reply-per-sender-per-day

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"synkra.email/mail/internal/model"
 )
@@ -583,4 +584,28 @@ func GetAttachment(ctx context.Context, q Querier, attID uuid.UUID) (*model.Atta
 		return nil, notFound(err)
 	}
 	return &a, nil
+}
+
+// ErrDuplicateInbound: sentinel for the (mailbox, message_id) dedupe path
+// (fix-list item 22) — the caller translates it into "already delivered".
+var ErrDuplicateInbound = errors.New("inbound duplicate already stored")
+
+// IsUniqueViolation reports whether err is PostgreSQL's unique-constraint
+// violation for the given index/constraint name (fix-list item 22).
+func IsUniqueViolation(err error, constraint string) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "23505" && pgErr.ConstraintName == constraint
+}
+
+// GetInboundByMsgID loads the existing inbound copy of a message in a
+// mailbox, keyed by its RFC Message-ID (fix-list item 22 dedupe path).
+// Runs on the pool, not a tx: the caller's tx is aborted by the unique
+// violation that triggered the dedupe.
+func GetInboundByMsgID(ctx context.Context, q Querier, mailboxID uuid.UUID, rfcMsgID string, out *model.Message) error {
+	row := q.QueryRow(ctx, `select id, spam_score from mail.message
+                where mailbox_id=$1 and message_id=$2 and direction='inbound' limit 1`, mailboxID, rfcMsgID)
+	return row.Scan(&out.ID, &out.SpamScore)
 }
