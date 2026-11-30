@@ -11,12 +11,29 @@
 const VERSION = 'v1.0.0';
 const SHELL_CACHE = `synkra-shell-${VERSION}`;
 const API_CACHE = `synkra-api-${VERSION}`;
+// Fix-list item 37: the API cache is keyed PER USER and wiped on logout —
+// cached /me, mailboxes and folders must never leak across accounts.
+let apiCacheName = API_CACHE;
 const SHELL_ASSETS = ['/', '/index.html', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL_ASSETS)).then(() => self.skipWaiting()),
   );
+});
+
+self.addEventListener('message', (event) => {
+  const d = event.data || {};
+  if (d.type === 'SYNKRA_USER' && d.id) {
+    apiCacheName = `synkra-api-${VERSION}-${d.id}`;
+  } else if (d.type === 'SYNKRA_LOGOUT') {
+    apiCacheName = API_CACHE;
+    event.waitUntil(
+      caches.keys().then((keys) =>
+        Promise.all(keys.filter((k) => k.startsWith('synkra-api-')).map((k) => caches.delete(k))),
+      ),
+    );
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -62,7 +79,7 @@ async function staleWhileRevalidate(req) {
 }
 
 async function networkFirst(req) {
-  const cache = await caches.open(API_CACHE);
+  const cache = await caches.open(apiCacheName);
   try {
     const res = await fetch(req);
     if (res.ok) cache.put(req, res.clone());

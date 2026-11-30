@@ -5,8 +5,7 @@ import { Avatar } from '@/design';
 import { truncate } from '@/lib/format';
 import type { Folder, Label, MessageSummary } from '@/lib/types';
 
-// NOTE: listTime is in @/lib/time — importing from correct path:
-// eslint-disable-next-line import/order
+// NOTE: listTime lives in @/lib/time (moved out of format).
 import { listTime } from '@/lib/time';
 
 interface Props {
