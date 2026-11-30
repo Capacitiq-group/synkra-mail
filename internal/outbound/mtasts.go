@@ -21,6 +21,7 @@ package outbound
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -48,13 +49,23 @@ const (
 	stsPath       = "/.well-known/mta-sts.txt"
 	stsMaxAgeCap  = 24 * time.Hour
 	stsFetchLimit = 64 * 1024
+	stsCacheMax   = 20000 // fix-list v2 N12: bounded policy cache
 )
 
 var (
 	stsMu    sync.Mutex
 	stsCache = map[string]*stsCacheEntry{}
 	// stsHTTPClient is injectable for tests (fake policy server).
-	stsHTTPClient = &http.Client{Timeout: 15 * time.Second}
+	// Fix-list v2 N12: admin-adjacent (DNS-directed) fetches get the vetted
+	// dialer — private/CAPTIVE addresses refused — and no redirects.
+	stsHTTPClient = &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{DialContext: vettedDialContext},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
 	// stsLookupTXT is injectable for tests.
 	stsLookupTXT = net.LookupTXT
 )
@@ -97,6 +108,19 @@ func stsPolicyFor(ctx context.Context, domain string) *stsPolicy {
 		age = 10 * time.Minute // negative cache: don't re-probe every delivery
 	}
 	stsMu.Lock()
+	// Fix-list v2 N12: the cache never pruned — one entry per recipient
+	// domain ever seen grows without bound. Sweep expired entries at the cap.
+	if len(stsCache) >= stsCacheMax {
+		nowSweep := time.Now()
+		for d, e := range stsCache {
+			if nowSweep.After(e.expires) {
+				delete(stsCache, d)
+			}
+		}
+		if len(stsCache) >= stsCacheMax {
+			stsCache = map[string]*stsCacheEntry{}
+		}
+	}
 	stsCache[domain] = &stsCacheEntry{policy: p, fetchErr: err, expires: now.Add(age)}
 	stsMu.Unlock()
 	return p
@@ -137,12 +161,17 @@ func stsFetch(ctx context.Context, domain string) (*stsPolicy, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("mta-sts policy fetch: HTTP %d", resp.StatusCode)
 	}
-	body := make([]byte, stsFetchLimit+1)
-	n, _ := resp.Body.Read(body)
-	if n > stsFetchLimit {
+	// Fix-list v2 N12: a single Read truncated multi-chunk responses, i.e.
+	// a policy could parse as something shorter and wrong. Read to EOF with
+	// a cap instead.
+	policyBody, rerr := io.ReadAll(io.LimitReader(resp.Body, stsFetchLimit+1))
+	if rerr != nil {
+		return nil, rerr
+	}
+	if len(policyBody) > stsFetchLimit {
 		return nil, fmt.Errorf("mta-sts policy oversized")
 	}
-	return parseSTSPolicy(string(body[:n]))
+	return parseSTSPolicy(string(policyBody))
 }
 
 // parseSTSPolicy parses the key:value policy file (RFC 8460 3.2).

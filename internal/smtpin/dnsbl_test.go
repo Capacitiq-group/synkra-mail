@@ -4,6 +4,7 @@ package smtpin
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 )
@@ -56,5 +57,47 @@ func TestMalwareHook(t *testing.T) {
 	av = s.verifyAuth(context.Background(), []byte("raw"), nil, "helo", "")
 	if av.Malware {
 		t.Fatal("nil hook must not flag malware")
+	}
+}
+
+// Fix-list v2 N14: only 127.0.0.0/8 return codes are listings; the
+// 127.255.255.x test range is an error, and the cache must stay bounded.
+func TestV2N14DNSBLListingJudgement(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"127.0.0.4", true},        // standard listing code
+		{"127.0.0.2", true},        // another zone's code
+		{"127.255.255.254", false}, // RFC 5782 4: test/error return
+		{"8.8.8.8", false},         // not a listing answer at all
+		{"", false},
+	}
+	for _, c := range cases {
+		var addrs []net.IP
+		if c.ip != "" {
+			addrs = []net.IP{net.ParseIP(c.ip)}
+		}
+		if got := dnsblListing(addrs); got != c.want {
+			t.Fatalf("dnsblListing(%q) = %v, want %v", c.ip, got, c.want)
+		}
+	}
+}
+
+func TestV2N14DNSBLCacheBounded(t *testing.T) {
+	old := dnsblCacheMax
+	dnsblCacheMax = 4
+	defer func() { dnsblCacheMax = old }()
+	dnsblMu.Lock()
+	dnsblCache = map[string]dnsblEntry{}
+	dnsblMu.Unlock()
+	for i := 0; i < 10; i++ {
+		dnsblHit(context.Background(), net.ParseIP(fmt.Sprintf("192.0.2.%d", i+1)))
+	}
+	dnsblMu.Lock()
+	n := len(dnsblCache)
+	dnsblMu.Unlock()
+	if n > dnsblCacheMax {
+		t.Fatalf("cache grew to %d beyond cap %d", n, dnsblCacheMax)
 	}
 }

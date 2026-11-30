@@ -526,6 +526,27 @@ var MalwareHook func(ctx context.Context, raw []byte) bool
 // SetMalwareHook wires a scanner (nil disables — the default).
 func SetMalwareHook(hook func(ctx context.Context, raw []byte) bool) { MalwareHook = hook }
 
+// dnsblListing judges a DNSBL answer set (fix-list v2 N14): a listing is a
+// 127.0.0.0/8 return code; the 127.255.255.x test range (RFC 5782 4) is an
+// ERROR indicator and must never count as a listing; non-loopback answers
+// are not listings at all.
+func dnsblListing(addrs []net.IP) bool {
+	for _, a := range addrs {
+		if a4 := a.To4(); a4 != nil && a4[0] == 127 {
+			if a4[1] == 255 && a4[2] == 255 {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// dnsblCacheMax bounds the result cache (fix-list v2 N14: it never pruned
+// and grew one entry per source IP forever). At the cap, expired entries are
+// swept; if that is not enough the cache resets — entries are recomputed.
+var dnsblCacheMax = 50000
+
 func dnsblHit(ctx context.Context, ip net.IP) string {
 	key := ip.String()
 	dnsblMu.Lock()
@@ -542,13 +563,24 @@ func dnsblHit(ctx context.Context, ip net.IP) string {
 			lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			addrs, err := dnsblLookup(lctx, fqdn)
 			cancel()
-			if err == nil && len(addrs) > 0 {
+			if err == nil && dnsblListing(addrs) {
 				hit = zone
 				break
 			}
 		}
 	}
 	dnsblMu.Lock()
+	if len(dnsblCache) >= dnsblCacheMax {
+		nowSweep := time.Now()
+		for k, e := range dnsblCache {
+			if nowSweep.After(e.until) {
+				delete(dnsblCache, k)
+			}
+		}
+		if len(dnsblCache) >= dnsblCacheMax {
+			dnsblCache = map[string]dnsblEntry{}
+		}
+	}
 	dnsblCache[key] = dnsblEntry{hit: hit, until: time.Now().Add(10 * time.Minute)}
 	dnsblMu.Unlock()
 	return hit
