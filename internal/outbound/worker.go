@@ -732,6 +732,9 @@ type SMTPTransport struct {
 	SourceIP string
 	// SkipEgressFilter is for tests against loopback fakes (HostPort set).
 	SkipEgressFilter bool
+	// UnverifiedTLSHook records a fallback to unverified-TLS delivery
+	// (fix-list item 26): transport-level, so the worker can persist an event.
+	UnverifiedTLSHook func(domain, host string)
 }
 
 func (t *SMTPTransport) Deliver(ctx context.Context, envFrom, rcptTo string, raw []byte) (int, string, error) {
@@ -743,16 +746,42 @@ func (t *SMTPTransport) Deliver(ctx context.Context, envFrom, rcptTo string, raw
 		return code, msg, err
 	}
 	var lastErr error
+	stsPolicy := stsPolicyFor(ctx, rcptDomainOf(rcptTo)) // nil: domain publishes no policy
 	for _, host := range hosts {
+		// Fix-list item 26: an enforce-mode policy restricts the MX set.
+		if stsPolicy != nil && stsPolicy.mode == "enforce" && !stsMXAllowed(stsPolicy, host) {
+			log.Printf("[outbound] %s skipped: outside %s MTA-STS enforce policy", hostOnly(host), rcptDomainOf(rcptTo))
+			lastErr = fmt.Errorf("mta-sts: mx %s not in policy", host)
+			continue
+		}
 		c, ext, err := t.connect(ctx, host, t.helo(), true)
 		if err != nil && isCertError(err) {
 			// One unverified-TLS retry (encrypted but unauthenticated). After
 			// that: abort — never fall back to cleartext mid-flight (Section 7.5).
+			// Fix-list item 26: an enforce-mode MTA-STS policy closes this
+			// fallback for domains that publish one.
+			if stsPolicy != nil && stsPolicy.mode == "enforce" {
+				lastErr = fmt.Errorf("mta-sts enforce: %w", err)
+				continue
+			}
 			c, ext, err = t.connect(ctx, host, t.helo(), false)
+			if err == nil {
+				// Fix-list item 26: unverified-TLS fallback is always recorded.
+				log.Printf("[outbound] %s: certificate verification failed; delivered over UNVERIFIED TLS", hostOnly(host))
+				if t.UnverifiedTLSHook != nil {
+					t.UnverifiedTLSHook(rcptDomainOf(rcptTo), hostOnly(host))
+				}
+			}
 		}
 		if err != nil {
 			lastErr = err
 			continue // next MX by preference
+		}
+		// Fix-list item 26: enforce mode also forbids the cleartext path.
+		if stsPolicy != nil && stsPolicy.mode == "enforce" && !ext["STARTTLS"] {
+			c.Close()
+			lastErr = fmt.Errorf("mta-sts enforce: %s does not offer STARTTLS", host)
+			continue
 		}
 		code, msg, err := t.converse(ctx, c, ext, host, envFrom, rcptTo, raw)
 		if err != nil && code == 0 && lastErr == nil {
@@ -788,13 +817,17 @@ func (t *SMTPTransport) deliverTo(ctx context.Context, host, envFrom, rcptTo str
 }
 
 // converse runs the MAIL/RCPT/DATA dialogue on an established connection.
-func (t *SMTPTransport) converse(ctx context.Context, c *textproto.Conn, ext map[string]bool, host, envFrom, rcptTo string, raw []byte) (int, string, error) {
-	defer c.Close()
+// Fix-list item 26: every phase re-arms the deadline — commands get the base
+// timeout; the DATA transfer gets room for the whole message.
+func (t *SMTPTransport) converse(ctx context.Context, sc *smtpConn, ext map[string]bool, host, envFrom, rcptTo string, raw []byte) (int, string, error) {
+	defer sc.Close()
+	c := sc.tp
 	if !ext["STARTTLS"] && t.HostPort == "" {
 		log.Printf("[outbound] %s does not offer STARTTLS; sending in cleartext", hostOnly(host))
 	}
 
 	cmd := func(format string, args ...any) (int, string, error) {
+		sc.phase(commandPhase)
 		id, cerr := c.Cmd(format, args...)
 		if cerr != nil {
 			return 0, "", cerr
@@ -823,6 +856,7 @@ func (t *SMTPTransport) converse(ctx context.Context, c *textproto.Conn, ext map
 		return code, msg, nil
 	}
 
+	sc.phase(commandPhase)
 	id, err := c.Cmd("DATA")
 	if err != nil {
 		return 0, "", err
@@ -833,6 +867,9 @@ func (t *SMTPTransport) converse(ctx context.Context, c *textproto.Conn, ext map
 	if err != nil {
 		return 0, "", err
 	}
+	// The transfer itself: base timeout + 60s per megabyte, floored at the
+	// base timeout and capped at ten minutes.
+	sc.phase(dataPhaseBudget(sc.ttl, len(raw)))
 	wr := c.DotWriter()
 	if _, werr := wr.Write(raw); werr != nil {
 		wr.Close()
@@ -841,6 +878,7 @@ func (t *SMTPTransport) converse(ctx context.Context, c *textproto.Conn, ext map
 	if werr := wr.Close(); werr != nil {
 		return 0, "", werr
 	}
+	sc.phase(commandPhase)
 	fcode, fmsg, err := c.ReadResponse(250)
 	if err != nil {
 		return 0, "", err
@@ -885,12 +923,45 @@ func pickMXHosts(rcptTo string) (hosts []string, code int, msg string, err error
 	return hosts, 0, "", nil
 }
 
+// smtpConn wraps a dialogue connection with per-phase deadlines (fix-list
+// item 26): the old single deadline covered the whole conversation including
+// DATA, so a large message to a slow server died at 60s mid-transfer.
+type smtpConn struct {
+	tp  *textproto.Conn
+	raw net.Conn
+	ttl time.Duration // the transport's base timeout (per phase by default)
+}
+
+// phase re-arms the socket deadline for the next phase. The DATA phase passes
+// a larger budget (it moves the whole message, not one command).
+func (sc *smtpConn) phase(d time.Duration) {
+	_ = sc.raw.SetDeadline(time.Now().Add(d))
+}
+
+func (sc *smtpConn) Close() error { return sc.tp.Close() }
+
+// Fix-list item 26: per-phase budgets. Every SMTP command gets 30s; the DATA
+// transfer gets the base timeout plus 60s per megabyte (capped at 10 minutes)
+// so a large message to a slow-but-alive server survives.
+const commandPhase = 30 * time.Second
+
+func dataPhaseBudget(base time.Duration, sizeBytes int) time.Duration {
+	if base <= 0 {
+		base = 60 * time.Second
+	}
+	budget := base + time.Duration(sizeBytes/1_000_000)*60*time.Second
+	if budget > 10*time.Minute {
+		budget = 10 * time.Minute
+	}
+	return budget
+}
+
 // connect dials host:25 (a HostPort keeps its own port), greets, upgrades via
 // the RFC 3207 sequence when advertised, and refuses to dial private or
 // loopback targets (audit item 10: MX records pointing at 127.0.0.1, RFC 1918
 // or link-local space were dialled happily — an SSRF door for any tenant).
 // verify controls certificate verification (Section 7.5).
-func (t *SMTPTransport) connect(ctx context.Context, host, helo string, verify bool) (*textproto.Conn, map[string]bool, error) {
+func (t *SMTPTransport) connect(ctx context.Context, host, helo string, verify bool) (*smtpConn, map[string]bool, error) {
 	d := t.Timeout
 	if d == 0 {
 		d = 60 * time.Second
@@ -921,24 +992,27 @@ func (t *SMTPTransport) connect(ctx context.Context, host, helo string, verify b
 	if err != nil {
 		return nil, nil, err
 	}
-	// One deadline for the whole dialogue; the per-command reads share it.
-	_ = conn.SetDeadline(time.Now().Add(d))
+	sc := &smtpConn{raw: conn, ttl: d}
+	sc.phase(d) // greeting budget
 	c := textproto.NewConn(conn)
 	if _, _, gerr := c.ReadResponse(220); gerr != nil {
 		c.Close()
 		return nil, nil, fmt.Errorf("greeting: %w", gerr)
 	}
+	sc.phase(d) // EHLO budget
 	ext, err := ehlo(c, helo)
 	if err != nil {
 		c.Close()
 		return nil, nil, err
 	}
+	sc.tp = c
 	if !ext["STARTTLS"] {
-		return c, ext, nil
+		return sc, ext, nil
 	}
 	// RFC 3207 4: send STARTTLS, read the 220 Go-ahead, and only then
 	// handshake. The old code skipped the command entirely, so real servers
 	// answered "502/503" to a TLS ClientHello and every send retried to death.
+	sc.phase(d)
 	id, serr := c.Cmd("STARTTLS")
 	if serr != nil {
 		c.Close()
@@ -962,13 +1036,15 @@ func (t *SMTPTransport) connect(ctx context.Context, host, helo string, verify b
 		return nil, nil, err
 	}
 	nc := textproto.NewConn(tlsConn)
+	sc.tp = nc
 	// The cipher suite changes the connection identity: greet again (RFC 3207 4).
+	sc.phase(d)
 	ext, err = ehlo(nc, helo)
 	if err != nil {
 		nc.Close()
 		return nil, nil, err
 	}
-	return nc, ext, nil
+	return sc, ext, nil
 }
 
 // egressAllowed refuses MX hosts that resolve into private, loopback,
