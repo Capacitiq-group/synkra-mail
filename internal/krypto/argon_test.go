@@ -9,13 +9,24 @@ import (
 	"time"
 )
 
+// minOf takes the fastest of three runs: a single sample flakes under test
+// parallelism (one run of this suite produced burn=59ms verify=294ms on a
+// loaded box — the minimum is stable where a sample is not).
+func minOf(f func()) time.Duration {
+	best := time.Duration(1<<62 - 1)
+	for i := 0; i < 3; i++ {
+		st := time.Now()
+		f()
+		if d := time.Since(st); d < best {
+			best = d
+		}
+	}
+	return best
+}
+
 func TestBurnArgonTakesComparableTime(t *testing.T) {
-	start := time.Now()
-	BurnArgon()
-	burn := time.Since(start)
-	start2 := time.Now()
-	_ = VerifyPassword(HashPassword("some-password"), "wrong")
-	real := time.Since(start2)
+	burn := minOf(BurnArgon)
+	real := minOf(func() { _ = VerifyPassword(HashPassword("some-password"), "wrong") })
 	// The dummy run must be in the same ballpark (within 4x) — a much
 	// faster unknown-account reply would leak account existence.
 	if burn < real/4 || burn > real*4+50*time.Millisecond {
