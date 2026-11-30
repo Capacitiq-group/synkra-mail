@@ -372,3 +372,10 @@ func RevokeSessionForUser(ctx context.Context, tx pgx.Tx, userID, sessionID uuid
 	}
 	return nil
 }
+
+// MarkEmailVerified stamps email_verified_at (fix-list item 30: the column
+// was never written, so verification had no effect).
+func MarkEmailVerified(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
+	_, err := tx.Exec(ctx, `update mail.user set email_verified_at = now() where id=$1`, userID)
+	return err
+}

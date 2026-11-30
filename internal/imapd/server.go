@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"synkra.email/mail/internal/tlsmgr"
 	"time"
 
@@ -89,7 +90,62 @@ func (s *Server) ListenAndServe() error {
 // ServeListener runs the IMAP server on an existing listener (tests, socket handover).
 func (s *Server) ServeListener(ln net.Listener) error {
 	srv := imapserver.New(&s.opts)
-	return srv.Serve(ln)
+	return srv.Serve(s.gate(ln))
+}
+
+// gate wraps the listener with the pre-login guards (fix-list item 36): a
+// total connection cap and an idle timeout. Unauthenticated connections that
+// connect and say nothing used to sit forever; now the socket deadline dies
+// after idleTimeout, and the server stops taking connections past maxConns.
+const (
+	imapMaxConns  = 200
+	imapIdleLimit = 30 * time.Minute
+)
+
+type connGate struct {
+	net.Listener
+	cur  int64
+	max  int
+	idle time.Duration
+}
+
+func (s *Server) gate(ln net.Listener) net.Listener {
+	return &connGate{Listener: ln, max: imapMaxConns, idle: imapIdleLimit}
+}
+
+func (g *connGate) Accept() (net.Conn, error) {
+	for {
+		c, err := g.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		n := atomic.AddInt64(&g.cur, 1)
+		if g.max > 0 && n > int64(g.max) {
+			atomic.AddInt64(&g.cur, -1)
+			_, _ = c.Write([]byte("* BYE too many connections\r\n"))
+			_ = c.Close()
+			continue
+		}
+		return &gatedConn{Conn: c, idle: g.idle, gate: g}, nil
+	}
+}
+
+type gatedConn struct {
+	net.Conn
+	idle    time.Duration
+	gate    *connGate
+	onClose sync.Once
+}
+
+func (c *gatedConn) Read(b []byte) (int, error) {
+	// Every byte of activity re-arms the idle deadline.
+	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	return c.Conn.Read(b)
+}
+
+func (c *gatedConn) Close() error {
+	c.onClose.Do(func() { atomic.AddInt64(&c.gate.cur, -1) })
+	return c.Conn.Close()
 }
 
 // ---- IMAP session state ----

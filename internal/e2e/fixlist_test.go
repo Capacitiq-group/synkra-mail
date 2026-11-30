@@ -5,6 +5,8 @@ package e2e
 // impersonated sessions, and the EPP step-up is throttled.
 
 import (
+	"fmt"
+	"io"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -523,5 +525,40 @@ func TestFix24PolicyRejectCapPausesMailbox(t *testing.T) {
 	}
 	if got.SendStatus != "paused_bounces" {
 		t.Fatalf("send status after cap = %q, want paused_bounces", got.SendStatus)
+	}
+}
+
+// Fix-list item 30: e-mail verification must actually do something —
+// consuming the token stamps email_verified_at (it was never written).
+func TestFix30EmailVerificationSetsFlag(t *testing.T) {
+	s := boot(t)
+	_, user, login, pw := s.provisionTenant(t, "verif")
+	token := s.login(t, login, pw)
+	st, resp, _ := s.apiReq(t, "POST", "/api/v1/me/verify-email", token, map[string]string{}, nil)
+	if st != 200 {
+		t.Fatalf("request verification: %d", st)
+	}
+	vt, _ := resp["token"].(string)
+	if vt == "" {
+		t.Fatal("dev must return the verification token")
+	}
+	creq, _ := http.NewRequest(http.MethodPost, s.apiURL+"/api/v1/auth/verify-email",
+		strings.NewReader(fmt.Sprintf(`{"token":%q}`, vt)))
+	creq.Header.Set("Content-Type", "application/json")
+	cresp, err := http.DefaultClient.Do(creq)
+	if err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	cbody, _ := io.ReadAll(cresp.Body)
+	cresp.Body.Close()
+	if cresp.StatusCode != 200 {
+		t.Fatalf("confirm: %d %s", cresp.StatusCode, cbody)
+	}
+	fresh, err := store.GetUserByEmail(context.Background(), s.st.Pool, user.Email)
+	if err != nil {
+		t.Fatalf("user lookup: %v", err)
+	}
+	if fresh.EmailVerifiedAt == nil {
+		t.Fatal("email_verified_at still null after verification")
 	}
 }

@@ -624,7 +624,12 @@ func (s *Service) VerifyEmailToken(ctx context.Context, token string) (uuid.UUID
 	err := s.Store.WithTx(ctx, func(tx store.Tx) error {
 		var e error
 		userID, _, e = store.ConsumeVerificationToken(ctx, tx, krypto.SHA256Hex(token))
-		return e
+		if e != nil {
+			return e
+		}
+		// Fix-list item 30: the flag was never written — verification was a
+		// no-op. Stamp it in the same transaction as the consumption.
+		return store.MarkEmailVerified(ctx, tx, userID)
 	})
 	return userID, err
 }

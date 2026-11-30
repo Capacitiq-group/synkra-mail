@@ -543,6 +543,15 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	ac := authFrom(r.Context())
+	// Fix-list item 30: in prod the sender's address must be verified before
+	// the platform relays for it (dev/test keep working so the suites stay
+	// independent of mail delivery).
+	if s.Cfg.Env == "prod" && ac.User.EmailVerifiedAt == nil {
+		writeErrorHint(w, http.StatusForbidden, "email_unverified",
+			"verify your e-mail address before sending",
+			"POST /api/v1/me/verify-email to request a verification mail")
+		return
+	}
 	// Cap the request one message above the plan's message cap: the JSON
 	// envelope and its attachments must fit both here and on the wire.
 	r.Body = http.MaxBytesReader(w, r.Body, s.Cfg.MaxMessageBytes+(1<<20))

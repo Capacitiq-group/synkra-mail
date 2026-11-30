@@ -344,3 +344,73 @@ func TestSignDeterminism(t *testing.T) {
 		t.Fatalf("scope missing from %q", a1)
 	}
 }
+
+// Fix-list item 40: transient 5xx retries, and a corrupted object fails at
+// EOF instead of silently delivering bad bytes.
+func TestS3RetryOn5xx(t *testing.T) {
+	fake := newFakeS3()
+	var gets int
+	var mu sync.Mutex
+	base := fake.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			gets++
+			n := gets
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		base.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	c, _ := New(testConfig(srv.URL))
+	content := []byte("retry me\r\n")
+	sha, _, err := c.Put(t.Context(), bytes.NewReader(content))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	rc, err := c.Open(t.Context(), sha)
+	if err != nil {
+		t.Fatalf("Open after 503 (must retry): %v", err)
+	}
+	b, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(b) != string(content) {
+		t.Fatalf("content mismatch after retry")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gets < 2 {
+		t.Fatalf("no retry observed (gets=%d)", gets)
+	}
+}
+
+func TestS3HashMismatchDetected(t *testing.T) {
+	fake := newFakeS3()
+	base := fake.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			// Serve DIFFERENT bytes than stored: a corrupted/swapped object.
+			w.Write([]byte("corrupted payload"))
+			return
+		}
+		base.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	c, _ := New(testConfig(srv.URL))
+	sha := hexSHA256([]byte("original"))
+	rc, err := c.Open(t.Context(), sha)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, err = io.ReadAll(rc)
+	_ = rc.Close()
+	if err == nil || !strings.Contains(err.Error(), "hash mismatch") {
+		t.Fatalf("corrupted object must fail at EOF, got %v", err)
+	}
+}

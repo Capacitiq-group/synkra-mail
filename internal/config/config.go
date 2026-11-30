@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -437,6 +438,21 @@ func (c *Config) validateProd() error {
 	}
 	if !c.TLSEnabled {
 		return fmt.Errorf("%w: SYNKRA_MAIL_TLS_CERT/SYNKRA_MAIL_TLS_KEY are required in prod (AUTH must never be offered in cleartext)", ErrProdConfig)
+	}
+	// Fix-list item 41: the remaining prod-only services must be explicitly
+	// configured — silent dev-style fallbacks (dry-run registrar, open
+	// invoices, unencrypted S3, unencrypted DB link) are refused.
+	if c.Registrar.APIKey == "" {
+		return fmt.Errorf("%w: registrar API key is required in prod (dry-run domains would 550 silently)", ErrProdConfig)
+	}
+	if c.Paystack.SecretKey == "" {
+		return fmt.Errorf("%w: Paystack secret key is required in prod (invoices would stay unchargeable)", ErrProdConfig)
+	}
+	if c.S3.Endpoint != "" && strings.HasPrefix(c.S3.Endpoint, "http://") {
+		return fmt.Errorf("%w: S3 endpoint must be https in prod", ErrProdConfig)
+	}
+	if u, err := url.Parse(c.DB.URL); err == nil && u.Scheme != "" && !strings.Contains(u.RawQuery, "sslmode=") {
+		return fmt.Errorf("%w: database URL must set sslmode explicitly in prod", ErrProdConfig)
 	}
 	return nil
 }

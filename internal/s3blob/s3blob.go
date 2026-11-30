@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/url"
@@ -56,8 +57,10 @@ func New(cfg config.S3) (*Client, error) {
 		host = cfg.Bucket + "." + base.Host
 	}
 	return &Client{
-		cfg:    cfg,
-		http:   &http.Client{Timeout: 120 * time.Second},
+		cfg: cfg,
+		// Fix-list item 40: 120s cut long downloads/uploads off mid-stream;
+		// 10 minutes bounds a hung connection while real large transfers pass.
+		http:   &http.Client{Timeout: 10 * time.Minute},
 		base:   base,
 		host:   host,
 		bucket: cfg.Bucket,
@@ -79,6 +82,36 @@ func (c *Client) objectURL(key string) *url.URL {
 // Put stores content and returns its hex sha256 + size. The body is buffered
 // (message bodies are capped at MaxMessageBytes, ~25 MB) so the SHA-256 can
 // double as the SigV4 payload hash and the object key in one pass.
+// doRetry runs the request builder up to three times (fix-list item 40):
+// transient 5xx and network errors retry with a short backoff. Every call
+// site rebuilds the request from a fully-buffered body, so retries are
+// idempotent. 4xx never retries (the answer is final).
+func (c *Client) doRetry(ctx context.Context, build func() (*http.Request, error)) (*http.Response, error) {
+	var resp *http.Response
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			}
+		}
+		req, berr := build()
+		if berr != nil {
+			return nil, berr
+		}
+		resp, err = c.http.Do(req)
+		if err == nil && resp.StatusCode/100 != 5 {
+			return resp, err
+		}
+		if resp != nil {
+			drainClose(resp)
+		}
+	}
+	return resp, err
+}
+
 func (c *Client) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	var buf bytes.Buffer
 	hr := blob.NewHashReader(r)
@@ -88,14 +121,15 @@ func (c *Client) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	sha := hr.Sum()
 	key := blob.PathFor(sha)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.objectURL(key).String(), bytes.NewReader(buf.Bytes()))
-	if err != nil {
-		return "", 0, err
-	}
-	req.ContentLength = hr.Size()
-	c.sign(req, sha, time.Now())
-
-	resp, err := c.http.Do(req)
+	resp, err := c.doRetry(ctx, func() (*http.Request, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPut, c.objectURL(key).String(), bytes.NewReader(buf.Bytes()))
+		if rerr != nil {
+			return nil, rerr
+		}
+		req.ContentLength = hr.Size()
+		c.sign(req, sha, time.Now())
+		return req, nil
+	})
 	if err != nil {
 		return "", 0, fmt.Errorf("s3blob: put %s: %w", key, err)
 	}
@@ -122,13 +156,14 @@ func (c *Client) Open(ctx context.Context, sha string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.objectURL(key).String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	c.sign(req, emptyPayloadSHA256, time.Now())
-
-	resp, err := c.http.Do(req)
+	resp, err := c.doRetry(ctx, func() (*http.Request, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, c.objectURL(key).String(), nil)
+		if rerr != nil {
+			return nil, rerr
+		}
+		c.sign(req, emptyPayloadSHA256, time.Now())
+		return req, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("s3blob: get %s: %w", key, err)
 	}
@@ -140,8 +175,34 @@ func (c *Client) Open(ctx context.Context, sha string) (io.ReadCloser, error) {
 		defer drainClose(resp)
 		return nil, c.httpError("get", key, resp)
 	}
-	return resp.Body, nil
+	// Fix-list item 40: verify the content hash on read — a corrupted or
+	// swapped object fails at EOF instead of silently delivering bad bytes.
+	return newHashVerifyBody(resp.Body, sha), nil
 }
+
+// hashVerifyBody wraps an object stream and checks the SHA-256 at EOF.
+type hashVerifyBody struct {
+	rc   io.ReadCloser
+	h    hash.Hash
+	want string
+}
+
+func newHashVerifyBody(rc io.ReadCloser, want string) io.ReadCloser {
+	return &hashVerifyBody{rc: rc, h: sha256.New(), want: want}
+}
+
+func (b *hashVerifyBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.h.Write(p[:n])
+	}
+	if err == io.EOF && hex.EncodeToString(b.h.Sum(nil)) != b.want {
+		return n, fmt.Errorf("s3blob: content hash mismatch (want %s, got %s)", b.want[:12], hex.EncodeToString(b.h.Sum(nil))[:12])
+	}
+	return n, err
+}
+
+func (b *hashVerifyBody) Close() error { return b.rc.Close() }
 
 // Stat reports the object size via HEAD.
 func (c *Client) Stat(ctx context.Context, sha string) (int64, error) {

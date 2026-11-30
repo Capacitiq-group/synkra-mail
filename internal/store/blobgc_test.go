@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -103,5 +104,60 @@ func TestBlobPurgeClaimSemantics(t *testing.T) {
 	var n int
 	if err := pool.QueryRow(ctx, `select count(*) from mail.blob where sha256=$1`, sha).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("row after claimed delete: n=%d err=%v", n, err)
+	}
+}
+
+// Fix-list item 33: composite-key constraints make cross-tenant rows
+// impossible at the DB level, not only in handlers.
+func TestTenancyCompositeConstraints(t *testing.T) {
+	ctx := context.Background()
+	if url := os.Getenv("SYNKRA_MAIL_TEST_URL"); url == "" {
+		t.Skip("SYNKRA_MAIL_TEST_URL not set")
+	}
+	pool, err := pgxpool.New(ctx, os.Getenv("SYNKRA_MAIL_TEST_URL"))
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool, "../../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	orgA, orgB := uuid.New(), uuid.New()
+	mbA := uuid.New()
+	plan := uuid.New()
+	if _, err := pool.Exec(ctx, `insert into mail.plan (id, slug, name, price_cents, mailbox_limit, alias_limit, shared_mailbox_limit, storage_total_mb) values ($1,$2,'tenancy-test',0,100,100,10,1024)`, plan, "tenancy-"+uuid.NewString()[:8]); err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	defer func() { pool.Exec(ctx, `delete from mail.plan where id=$1`, plan) }()
+	// The mailbox lives in org A; org B tries to hang data off it.
+	if _, err := pool.Exec(ctx, `insert into mail.org (id, name, plan_id) values ($1,'a',$3), ($2,'b',$3)`, orgA, orgB, plan); err != nil {
+		t.Fatalf("orgs: %v", err)
+	}
+	defer func() {
+		pool.Exec(ctx, `delete from mail.org where id in ($1,$2)`, orgA, orgB)
+	}()
+	if _, err := pool.Exec(ctx, `insert into mail.mailbox (id, org_id, name, kind) values ($1,$2,'mb','user')`, mbA, orgA); err != nil {
+		t.Fatalf("mailbox: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `insert into mail.blob (sha256, size_bytes, refcount) values ('sha-tenancy', 3, 0)`); err != nil {
+		t.Fatalf("blob: %v", err)
+	}
+	defer func() { pool.Exec(ctx, `delete from mail.blob where sha256='sha-tenancy'`) }()
+
+	// A message row claiming org B but pointing at org A's mailbox must be
+	// rejected by the composite FK.
+	_, err = pool.Exec(ctx, `insert into mail.message (id, org_id, mailbox_id, blob_sha256, direction, size_bytes, internal_date)
+		values ($1,$2,$3,'sha-tenancy','inbound',3,now())`, uuid.New(), orgB, mbA)
+	if err == nil || !strings.Contains(err.Error(), "message_mailbox_org_fk") {
+		t.Fatalf("cross-tenant message must violate the composite FK, got %v", err)
+	}
+
+	// Same-org insert passes.
+	_, err = pool.Exec(ctx, `insert into mail.message (id, org_id, mailbox_id, blob_sha256, direction, size_bytes, internal_date)
+		values ($1,$2,$3,'sha-tenancy','inbound',3,now())`, uuid.New(), orgA, mbA)
+	if err != nil {
+		t.Fatalf("same-tenant message rejected: %v", err)
 	}
 }

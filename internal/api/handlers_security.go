@@ -4,6 +4,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -11,8 +12,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"synkra.email/mail/internal/authn"
 	"synkra.email/mail/internal/ids"
 	"synkra.email/mail/internal/krypto"
+	"synkra.email/mail/internal/mimeutil"
+	"synkra.email/mail/internal/outbound"
 	"synkra.email/mail/internal/store"
 )
 
@@ -144,8 +148,34 @@ func (s *Server) handleRequestEmailVerification(w http.ResponseWriter, r *http.R
 		// Dev/test honesty: there is no outbound mail in dev, so the token is
 		// returned directly. Prod delivers it through the platform sender.
 		resp["token"] = token
+	} else {
+		// Fix-list item 30: prod mails the token — the old code returned only
+		// {"ok":true} and the token went nowhere, so verification could never
+		// complete. Send failure is an honest 503, never a silent no-op.
+		if err := s.sendVerificationMail(r.Context(), ac, token); err != nil {
+			writeError(w, http.StatusBadGateway, "verification_mail_failed",
+				"the verification e-mail could not be queued; try again shortly")
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// sendVerificationMail queues the token mail from the platform postmaster to
+// the account's real address (fix-list item 30).
+func (s *Server) sendVerificationMail(ctx context.Context, ac *authn.AuthContext, token string) error {
+	if s.Pipeline == nil {
+		return errors.New("no outbound pipeline configured")
+	}
+	subject := "Verify your e-mail address"
+	text := "Welcome to Synkra Mail.\n\nConfirm this address with the token below (valid for 48 hours):\n\n" +
+		token + "\n\nIf you did not sign up, ignore this message."
+	_, _, err := s.Pipeline.ComposeAndQueue(ctx, ac.User.ID, ac.User.OrgID, outbound.ComposeInput{
+		From:    mimeutil.Addr{Email: "postmaster@" + s.Cfg.PlatformDomain, Name: "Synkra Mail"},
+		To:      []mimeutil.Addr{{Email: ac.User.Email}},
+		Subject: subject, Text: text,
+	})
+	return err
 }
 
 func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
