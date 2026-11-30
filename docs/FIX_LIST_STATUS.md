@@ -13,7 +13,7 @@ commit message; the consolidated table is below.
 | 2 | Tracker cannot reach the core | `cfg.CoreBaseURL()` (scheme qualifies host:port; `SYNKRA_MAIL_CORE_URL` override) used by tracker + in-process tracker. `TestPostEventThroughRealClient`, `TestSchemelessURLFails` |
 | 3 | First AXFR deadlocks the DNS server | Zone snapshot under RLock then release; AXFR streams across ≤60 KiB messages (SOA…records…SOA); counter after release. `TestAXFRThenFollowUpQuery`, `TestAXFRStreamsAcrossMessages` |
 | 4 | DNS handler panics on zero questions | FORMERR for `len(Question)==0` + recover→SERVFAIL wrapper. `TestZeroQuestionsReturnsFormErr` |
-| 5 | No implicit TLS; certs frozen at boot | `internal/tlsmgr` (mtime-based reload + SIGHUP); 465/993 implicit-TLS listeners (prod defaults). `TestCertificateReloadsOnChange`, `TestReloadAll`, `TestTLSConfigServesHello` |
+| 5 | No implicit TLS; certs frozen at boot | `internal/tlsmgr` (mtime-based reload + SIGHUP). **Fix-list v2 N2:** the 465/993 implicit-TLS listeners were claimed before they existed — they are now really wired in `cmd/maild/main.go` (prod defaults `:465`/`:993`, guarded by `TLSEnabled`), proven by `TestSubmissionImplicitTLSHandshake` and `TestIMAPImplicitTLSHandshake`. `TestCertificateReloadsOnChange`, `TestReloadAll`, `TestTLSConfigServesHello` |
 
 ## Done — with tests (P1)
 

@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -198,12 +199,34 @@ func main() {
 		}
 		go func() { errCh <- sub.Serve(ln) }()
 		log.Printf("[submission] SMTP submission on %s", cfg.SubmissionAddr)
+		// Fix-list v2 N2: 465 implicit TLS (config defaults to :465 in prod).
+		if cfg.TLSEnabled && cfg.SubmissionTLSAddr != "" {
+			tlsLn, err := net.Listen("tcp", cfg.SubmissionTLSAddr)
+			if err != nil {
+				log.Fatalf("submission-tls listen: %v", err)
+			}
+			go func() {
+				errCh <- sub.Serve(tls.NewListener(tlsLn, tlsmgr.For(cfg.TLSCertFile, cfg.TLSKeyFile).TLSConfig()))
+			}()
+			log.Printf("[submission] implicit-TLS submission on %s", cfg.SubmissionTLSAddr)
+		}
 	}
 
 	if roles["imap"] {
 		imap := imapd.New(cfg, st, authSvc, blobStore, hub)
 		go func() { errCh <- imap.ListenAndServe() }()
 		log.Printf("[imap] listening on %s", cfg.IMAPAddr)
+		// Fix-list v2 N2: 993 implicit TLS (config defaults to :993 in prod).
+		if cfg.TLSEnabled && cfg.IMAPSAddr != "" {
+			tlsLn, err := net.Listen("tcp", cfg.IMAPSAddr)
+			if err != nil {
+				log.Fatalf("imaps listen: %v", err)
+			}
+			go func() {
+				errCh <- imap.ServeListener(tls.NewListener(tlsLn, tlsmgr.For(cfg.TLSCertFile, cfg.TLSKeyFile).TLSConfig()))
+			}()
+			log.Printf("[imap] implicit-TLS IMAPS on %s", cfg.IMAPSAddr)
+		}
 	}
 
 	// Fix-list item 5: SIGHUP re-reads certificate files on every listener
