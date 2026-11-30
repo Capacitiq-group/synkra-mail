@@ -38,6 +38,7 @@ type Deps struct {
 // AuthVerdicts carries pipeline stage results (Section 7.2).
 type AuthVerdicts struct {
 	SPF        string // pass | fail | softfail | none | neutral | permerror | temperror
+	SPFHelo    string // same values, evaluated for the HELO identity (RFC 7208 §2.4)
 	DKIM       string // pass | fail | none
 	DKIMDomain string
 	// DKIMPassDomains: EVERY domain with a passing signature — DMARC needs
@@ -461,6 +462,15 @@ func Score(av *AuthVerdicts) float64 {
 		s += 2 // tag (Section 5.1: reject requires DMARC policy behind it)
 	case "softfail":
 		s += 1
+	}
+	// Fix-list item 21: HELO-identity SPF — a forged HELO name fails its own
+	// SPF record; weight it lightly so shared senders with sloppy HELOs are
+	// not nuked.
+	switch av.SPFHelo {
+	case "fail":
+		s += 1.5
+	case "softfail":
+		s += 0.5
 	}
 	if av.DKIM == "fail" {
 		s += 3

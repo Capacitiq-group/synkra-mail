@@ -134,7 +134,6 @@ type inboundSession struct {
 	srv      *Server
 	conn     *gosmtp.Conn
 	remoteIP net.IP
-	helo     string
 	from     string
 	rcpts    []string
 	badRcpts int // unknown-recipient count for the tarpit (fix-list item 19)
@@ -207,7 +206,10 @@ func (s *inboundSession) Data(r io.Reader) error {
 		return &gosmtp.SMTPError{Code: 503, Message: "no valid recipients"}
 	}
 
-	av := s.srv.verifyAuth(context.Background(), raw, s.remoteIP, s.helo, s.from)
+	// Fix-list item 21: helo comes from the connection (go-smtp keeps the
+	// HELO/EHLO argument on the Conn; the session field is never populated
+	// because NewSession runs before HELO).
+	av := s.srv.verifyAuth(context.Background(), raw, s.remoteIP, s.conn.Hostname(), s.from)
 
 	ctx := context.Background()
 	for _, rcpt := range s.rcpts {
@@ -257,6 +259,19 @@ func (s *Server) verifyAuth(ctx context.Context, raw []byte, ip net.IP, helo, en
 		if av.SPF == "" {
 			av.SPF = "none"
 		}
+	}
+
+	// Fix-list item 21: SPF HELO identity (RFC 7208 §2.4) — evaluate the
+	// connecting host's own name. Only meaningful when helo is a FQDN, not an
+	// address literal (`[1.2.3.4]`) or missing.
+	if ip != nil && helo != "" && strings.Contains(helo, ".") && !strings.HasPrefix(helo, "[") {
+		res, _ := spf.CheckHostWithSender(ip, helo, helo)
+		av.SPFHelo = string(res)
+		if av.SPFHelo == "" {
+			av.SPFHelo = "none"
+		}
+	} else {
+		av.SPFHelo = "none"
 	}
 
 	// DKIM: verify any signatures; remember EVERY passing domain so DMARC can
