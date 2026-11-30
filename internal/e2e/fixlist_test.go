@@ -677,3 +677,55 @@ func TestV2N4RoleHierarchyMatrix(t *testing.T) {
 		t.Fatalf("owner role change refused: %d", st)
 	}
 }
+
+// Fix-list v2 N5+N10: the org console is admin-only with default-deny API-key
+// scopes — members cannot read it, read-scoped keys cannot mutate it.
+func TestV2N5ConsoleGuardScopes(t *testing.T) {
+	s := boot(t)
+	orgA, _, loginA, pwA := s.provisionTenant(t, "cg")
+	owner := s.login(t, loginA, pwA)
+
+	// Member user.
+	memberEmail := "mem-" + orgA.ID.String()[:8] + "@" + s.cfg.PlatformDomain
+	st, _, _ := s.apiReq(t, "POST", "/api/v1/users/invite", owner, map[string]string{
+		"email": memberEmail, "display_name": "Mem", "password": "MemberPassw0rd!",
+	}, nil)
+	if st != 200 && st != 201 {
+		t.Fatalf("invite: %d", st)
+	}
+	member := s.login(t, memberEmail, "MemberPassw0rd!")
+
+	// N10: member listing org users / audit / DSAR / IP restrictions → 403.
+	for _, path := range []string{"/api/v1/org/users", "/api/v1/org/audit", "/api/v1/org/dsar", "/api/v1/org/ip-restrictions"} {
+		st, _, _ = s.apiReq(t, "GET", path, member, nil, nil)
+		if st != 403 {
+			t.Fatalf("member GET %s must be 403, got %d", path, st)
+		}
+	}
+	// Control: admin (owner) reads the console → 200.
+	st, _, _ = s.apiReq(t, "GET", "/api/v1/org/users", owner, nil, nil)
+	if st != 200 {
+		t.Fatalf("owner GET /org/users must be 200, got %d", st)
+	}
+
+	// N5: read-scoped API key — GET passes, mutation refused.
+	st, body, _ := s.apiReq(t, "POST", "/api/v1/org/api-keys", owner, map[string]string{
+		"name": "ro-key", "scopes": "read",
+	}, nil)
+	if st != 201 {
+		t.Fatalf("create key: %d %v", st, body)
+	}
+	keyToken, _ := body["token"].(string)
+	if keyToken == "" {
+		t.Fatalf("key token missing: %v", body)
+	}
+	st, _, _ = s.apiReq(t, "GET", "/api/v1/org/users", keyToken, nil, nil)
+	if st != 200 {
+		t.Fatalf("read-scoped key GET /org/users must be 200, got %d", st)
+	}
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/org/signature-templates", keyToken,
+		map[string]string{"name": "t"}, nil)
+	if st != 403 {
+		t.Fatalf("read-scoped key mutation must be 403, got %d", st)
+	}
+}

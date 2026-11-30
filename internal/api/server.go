@@ -52,6 +52,11 @@ func (s *Server) Routes() http.Handler {
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireSession)
 			r.Use(s.limitBody(1 << 20)) // 1 MiB default JSON envelope
+			// Fix-list v2 N5+N10: the whole /org/* console surface — current
+			// and future routes — requires a real org admin, refuses
+			// impersonated sessions, and enforces API-key scopes default-deny
+			// (GET needs "read", mutations need "write").
+			r.Use(s.orgConsoleGuard)
 			r.Get("/me", s.handleMe)
 			r.Post("/auth/logout", s.handleLogout)
 
@@ -371,6 +376,47 @@ func (s *Server) requireStaff(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxAuth, ac)))
+	})
+}
+
+// orgConsoleGuard (fix-list v2 N5+N10): covers every /org/* route at once —
+// members cannot read the console (user list, audit, DSAR, IP restrictions
+// were open before), impersonated sessions are refused, and api-key sessions
+// are scoped: GET needs "read", anything mutating needs "write".
+func (s *Server) orgConsoleGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/v1/org/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ac := authFrom(r.Context())
+		if ac == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if ac.Impersonating() {
+			writeError(w, http.StatusForbidden, "forbidden",
+				"impersonated sessions cannot use the org console")
+			return
+		}
+		if !orgAdminOnly(ac) {
+			writeError(w, http.StatusForbidden, "forbidden", "org admin only")
+			return
+		}
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			if !ac.HasScope("read") {
+				writeErrorHint(w, http.StatusForbidden, "scope_required",
+					"This API key's scope does not permit reading the org console",
+					"create a scoped key with the read scope")
+				return
+			}
+		} else if !ac.HasScope("write") {
+			writeErrorHint(w, http.StatusForbidden, "scope_required",
+				"This API key's scope does not permit mutating the org console",
+				"create a scoped key with the write scope for mutations")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
