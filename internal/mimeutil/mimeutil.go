@@ -35,6 +35,10 @@ type Parsed struct {
 	Attachments []Att
 	SizeBytes   int64
 	Date        time.Time
+	// Fix-list item 23 (backscatter): Bulk marks list/auto-generated mail;
+	// AutoSubmitted carries the RFC 3834 header ("" when absent).
+	Bulk          bool
+	AutoSubmitted string
 }
 
 // HasAttachments reports whether the message carries real attachments
@@ -73,6 +77,20 @@ func Parse(raw []byte) (*Parsed, error) {
 		Subject:   env.GetHeader("Subject"),
 		SizeBytes: int64(len(raw)),
 	}
+	// Fix-list item 23: backscatter inputs — automated-sender markers.
+	// Bulk: list mail and other auto-generated mail must never trigger an
+	// auto-reply (RFC 3834 §5.1); AutoSubmitted: "no" is the default absence,
+	// anything else means a robot sent it.
+	switch strings.ToLower(env.GetHeader("Precedence")) {
+	case "bulk", "junk", "list":
+		p.Bulk = true
+	}
+	if env.GetHeader("List-Id") != "" || env.GetHeader("List-Unsubscribe") != "" ||
+		env.GetHeader("X-Autorespond") != "" || env.GetHeader("X-Autoreply") != "" ||
+		env.GetHeader("X-Auto-Response-Suppress") != "" {
+		p.Bulk = true
+	}
+	p.AutoSubmitted = env.GetHeader("Auto-Submitted")
 	p.Refs = parseReferences(env.GetHeader("References"))
 	if from, err := env.AddressList("From"); err == nil && len(from) > 0 {
 		p.FromEmail = from[0].Address
@@ -182,6 +200,10 @@ type ComposeInput struct {
 	// (register §12e). Empty: no header.
 	ListUnsubscribe string
 	ListID          string
+
+	// AutoReply: RFC 3834 machine-generated marker for autoresponder output
+	// (fix-list item 23) — adds Auto-Submitted: auto-replied + Precedence: bulk.
+	AutoReply bool
 }
 
 // Build renders an RFC 822 message (quoted-printable text, multipart when
@@ -260,6 +282,12 @@ func Build(in ComposeInput) (raw []byte, messageID string, err error) {
 	}
 	if in.ListID != "" {
 		h.Set("List-Id", in.ListID)
+	}
+	// Fix-list item 23: RFC 3834 — an auto-reply must mark itself so other
+	// autoresponders (and mail clients) stay quiet in turn.
+	if in.AutoReply {
+		h.Set("Auto-Submitted", "auto-replied")
+		h.Set("Precedence", "bulk")
 	}
 
 	hasAttachments := false

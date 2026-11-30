@@ -428,8 +428,15 @@ func (d *Deps) storeMessageOpts(ctx context.Context, raw []byte, envFrom string,
 	// guards run here; the reply itself goes out through the wired sender.
 	// Migration deliveries skip it (fix-list item 8): historical mail must
 	// not trigger replies.
+	// Fix-list item 23 (backscatter): a reply goes to the envelope sender,
+	// which for spam/bulk/spoofed/automated mail is a victim or a robot —
+	// never answer spam-tagged, bulk-list, DMARC-failed or machine-sent mail.
 	if d.AutoReply != nil && !skipAutoReply && envFrom != "" && folder.SpecialUse == model.FolderInbox &&
-		!isDaemonPath(envFrom) {
+		!isDaemonPath(envFrom) &&
+		score < 5 &&
+		av.DMARC != "fail" &&
+		!parsed.Bulk &&
+		(parsed.AutoSubmitted == "" || strings.EqualFold(parsed.AutoSubmitted, "no")) {
 		log.Printf("[ingest] autoresponder check for mailbox %s from %s", mb.ID, logDomain(envFrom))
 		if ok, _ := store.ShouldAutoReply(ctx, d.Store.Pool, mb.ID, time.Now(), envFrom); ok {
 			if cerr := d.Store.WithTx(ctx, func(tx store.Tx) error {

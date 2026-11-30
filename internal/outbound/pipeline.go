@@ -68,6 +68,7 @@ type ComposeInput struct {
 	Newsletter      bool // RFC 2369 bulk mail: adds List-Unsubscribe (register §12e)
 	ListUnsubscribe string
 	ListID          string
+	AutoReply       bool // RFC 3834 marker (fix-list item 23)
 }
 
 // RecipientView is the API response: what happened per recipient.
@@ -396,6 +397,7 @@ func (p *Pipeline) SendAutoReply(ctx context.Context, mailboxID, orgID uuid.UUID
 		From:    mimeutil.Addr{Email: from, Name: fromName},
 		To:      []mimeutil.Addr{{Email: to}},
 		Subject: subject, Text: ar.Body,
+		AutoReply: true, // fix-list item 23: RFC 3834 marker on every auto-reply
 	}
 	userID := uuid.Nil
 	if mb.OwnerUserID != nil {
@@ -416,7 +418,7 @@ func (p *Pipeline) build(in ComposeInput) ([]byte, string, error) {
 		Text: in.Text, HTML: in.HTML, InReplyTo: in.InReplyTo, References: in.References,
 		Attachments: in.Attachments, Date: in.Date,
 		MessageIDDomain: p.Cfg.Hostname,
-		ListUnsubscribe: in.ListUnsubscribe, ListID: in.ListID,
+		ListUnsubscribe: in.ListUnsubscribe, ListID: in.ListID, AutoReply: in.AutoReply,
 	})
 }
 

@@ -265,3 +265,42 @@ func TestAddMissingHeaders(t *testing.T) {
 		t.Fatal("HasHeader must match whole names, not prefixes")
 	}
 }
+
+// Fix-list item 23: backscatter inputs — the parser flags bulk/automated
+// mail, and Build stamps RFC 3834 markers on auto-replies.
+func TestBackscatterInputs(t *testing.T) {
+	p, err := Parse([]byte("From: robot@list.example\r\nPrecedence: bulk\r\nList-Id: <x.example>\r\nSubject: s\r\n\r\nbody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Bulk {
+		t.Fatalf("Precedence+List-Id not flagged bulk")
+	}
+
+	p, err = Parse([]byte("From: robot@x.example\r\nAuto-Submitted: auto-generated\r\nSubject: s\r\n\r\nbody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.AutoSubmitted != "auto-generated" {
+		t.Fatalf("AutoSubmitted = %q", p.AutoSubmitted)
+	}
+
+	p, err = Parse([]byte("From: human@x.example\r\nSubject: s\r\n\r\nbody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Bulk || p.AutoSubmitted != "" {
+		t.Fatalf("plain mail flagged automated")
+	}
+
+	raw, _, err := Build(ComposeInput{
+		From: Addr{Email: "me@example.org"}, To: []Addr{{Email: "you@example.net"}},
+		Subject: "away", Text: "I am away", AutoReply: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "Auto-Submitted: auto-replied") || !strings.Contains(string(raw), "Precedence: bulk") {
+		t.Fatalf("auto-reply headers missing:\n%s", raw[:400])
+	}
+}
