@@ -6,6 +6,7 @@ package api
 
 import (
 	"context"
+	crand "crypto/rand"
 	"fmt"
 	"net/http"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"synkra.email/mail/internal/ids"
 	"synkra.email/mail/internal/krypto"
 	"synkra.email/mail/internal/model"
+	"synkra.email/mail/internal/outbound"
 	"synkra.email/mail/internal/store"
 )
 
@@ -286,13 +288,20 @@ func validEmail(s string) bool {
 	return at > 0 && at < len(s)-1 && !strings.ContainsAny(s, " \t")
 }
 
+// Fix-list v2 N6: the old generator drew every character from
+// time.Now().UnixNano() — a temp password was predictable to anyone who
+// could guess the creation second. 16 chars from crypto/rand now.
 func genTempPassword() string {
 	const chars = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
-	b := make([]byte, 12)
-	for i := range b {
-		b[i] = chars[time.Now().UnixNano()%int64(len(chars))]
+	b := make([]byte, 16)
+	if _, err := crand.Read(b); err != nil {
+		panic("crypto/rand unavailable: " + err.Error())
 	}
-	return string(b) + "!1"
+	out := make([]byte, len(b))
+	for i, v := range b {
+		out[i] = chars[int(v)%len(chars)]
+	}
+	return string(out) + "!1A"
 }
 
 // ---- offboard with continuity routing ----
@@ -336,7 +345,7 @@ func (s *Server) handleOffboardUser(w http.ResponseWriter, r *http.Request) {
 		if err := store.OffboardUser(r.Context(), tx, ac.User.OrgID, uid, cmb); err != nil {
 			return err
 		}
-		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, false, "user.offboarded", "user", uid.String(),
+		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, ac.Impersonating(), "user.offboarded", "user", uid.String(),
 			target.Email, jsonBytes(map[string]any{"continuity_mailbox": cmb.String()}))
 	}); err != nil {
 		mapError(w, err)
@@ -460,7 +469,7 @@ func (s *Server) handleCreateOrgAddress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.Store.WithTx(r.Context(), func(tx store.Tx) error {
-		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, false, "address.created", "address", a.ID.String(), a.Local, jsonBytes(map[string]any{"kind": req.Kind}))
+		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, ac.Impersonating(), "address.created", "address", a.ID.String(), a.Local, jsonBytes(map[string]any{"kind": req.Kind}))
 	}); err != nil {
 		mapError(w, err)
 		return
@@ -660,7 +669,7 @@ func (s *Server) handleSetSignaturePolicy(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.Store.WithTx(r.Context(), func(tx store.Tx) error {
-		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, false, "org.signature_policy", "org", ac.User.OrgID.String(), "", jsonBytes(map[string]any{"policy": req.Policy}))
+		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, ac.Impersonating(), "org.signature_policy", "org", ac.User.OrgID.String(), "", jsonBytes(map[string]any{"policy": req.Policy}))
 	}); err != nil {
 		mapError(w, err)
 		return
@@ -774,7 +783,7 @@ func (s *Server) handleSetDSARStatus(w http.ResponseWriter, r *http.Request) {
 		if err := store.SetDSARStatus(r.Context(), tx, ac.User.OrgID, id, req.Status, req.Notes, ac.User.ID); err != nil {
 			return err
 		}
-		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, false, "dsar.status", "dsar_request", id.String(), req.Status, nil)
+		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, ac.Impersonating(), "dsar.status", "dsar_request", id.String(), req.Status, nil)
 	}); err != nil {
 		mapError(w, err)
 		return
@@ -817,7 +826,7 @@ func (s *Server) handleSetIPRestrictions(w http.ResponseWriter, r *http.Request)
 		if err := store.ReplaceIPAllowlist(r.Context(), tx, ac.User.OrgID, req.Enabled, req.Entries); err != nil {
 			return err
 		}
-		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, false, "org.ip_restrictions", "org", ac.User.OrgID.String(), "", jsonBytes(map[string]any{"enabled": req.Enabled, "count": len(req.Entries)}))
+		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, ac.Impersonating(), "org.ip_restrictions", "org", ac.User.OrgID.String(), "", jsonBytes(map[string]any{"enabled": req.Enabled, "count": len(req.Entries)}))
 	}); err != nil {
 		writeErrorHint(w, http.StatusBadRequest, "invalid_request", err.Error(), "entries must be CIDR blocks, e.g. 102.89.44.0/24")
 		return
@@ -889,7 +898,7 @@ func (s *Server) handleSetSSO(w http.ResponseWriter, r *http.Request) {
 		if err := store.UpsertSSOConfig(r.Context(), tx, &c); err != nil {
 			return err
 		}
-		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, false, "org.sso_config", "org", ac.User.OrgID.String(), "", jsonBytes(map[string]any{"protocol": req.Protocol, "enforced": req.Enforced}))
+		return store.RecordAudit(r.Context(), tx, &ac.User.ID, nil, ac.Impersonating(), "org.sso_config", "org", ac.User.OrgID.String(), "", jsonBytes(map[string]any{"protocol": req.Protocol, "enforced": req.Enforced}))
 	}); err != nil {
 		mapError(w, err)
 		return
@@ -914,7 +923,16 @@ func (s *Server) handleTestSSO(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "no metadata_url configured")
 		return
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Fix-list v2 N8: admin-supplied metadata URLs are an SSRF vector —
+	// vetted dialer (private/CAPTIVE refused), redirects disabled, response
+	// capped, generic errors (no upstream detail leaks).
+	client := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DialContext: outbound.VettedDialContext},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	res, err := client.Get(c.MetadataURL)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "metadata unreachable: " + err.Error()})

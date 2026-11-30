@@ -1103,6 +1103,12 @@ func webhookLoopbackAllowed() bool {
 		os.Getenv("SYNKRA_MAIL_ENV") != "prod"
 }
 
+// VettedDialContext is vettedDialContext for other packages (fix-list v2
+// N8: the SSO metadata fetch must not become an SSRF).
+func VettedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return vettedDialContext(ctx, network, addr)
+}
+
 func vettedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {

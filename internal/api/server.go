@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -314,17 +313,25 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 		}
 		// IP restrictions (phase 12): when the org enables them, every
 		// session request must originate from an allowlisted CIDR.
+		// Fix-list v2 N7: the allowlist used the raw socket address (behind
+		// a proxy that is the proxy's IP) and failed OPEN on any lookup or
+		// parse error. It now uses the shared trusted-proxy-aware remoteIP
+		// helper and fails closed — a session from an unknown network is
+		// refused, never waved through.
 		if on, oerr := store.IPRestrictionsEnabled(r.Context(), s.Store.Pool, ac.User.OrgID); oerr == nil && on {
-			ra, _, _ := net.SplitHostPort(r.RemoteAddr)
-			ip, perr := netip.ParseAddr(ra)
+			ip, perr := netip.ParseAddr(s.remoteIP(r))
+			allowed := false
 			if perr == nil {
 				okIP, aerr := store.IPAllowed(r.Context(), s.Store.Pool, ac.User.OrgID, ip)
-				if aerr == nil && !okIP {
-					writeErrorHint(w, http.StatusForbidden, "ip_restricted",
-						"This network is not on the organisation's IP allowlist",
-						"ask the org admin to add your egress CIDR")
-					return
+				if aerr == nil {
+					allowed = okIP
 				}
+			}
+			if !allowed {
+				writeErrorHint(w, http.StatusForbidden, "ip_restricted",
+					"This network is not on the organisation's IP allowlist",
+					"ask the org admin to add your egress CIDR")
+				return
 			}
 		}
 		if ac.Org.Status == "suspended" {
