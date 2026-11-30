@@ -163,6 +163,10 @@ func (j *Janitor) prune(table string, days int, ctx context.Context) {
 // gcBlobs deletes zero-ref blobs whose 7-day purge grace has elapsed: the file
 // first, then the row (a missing file releases the row too — content is
 // content-addressed, so a dangling row without a file is only a counter).
+// Fix-list item 25: listing was racing concurrent ingests that re-reference
+// the same content. Every delete now starts with ClaimPurgeableBlob, which
+// re-checks the refcount inside the claim transaction and stamps a tombstone
+// that makes AddBlobRef refuse the blob until the row is gone.
 func (j *Janitor) gcBlobs(ctx context.Context) {
 	batch := j.Cfg.BlobBatch
 	if batch <= 0 {
@@ -173,16 +177,34 @@ func (j *Janitor) gcBlobs(ctx context.Context) {
 		log.Printf("[janitor] list purgeable blobs: %v", err)
 		return
 	}
+	gone := 0
 	for _, sha := range shas {
-		if err := j.Blobs.Delete(ctx, sha); err != nil {
-			log.Printf("[janitor] blob delete %s…: %v", sha[:12], err)
+		claimed := false
+		if err := j.Store.WithTx(ctx, func(tx store.Tx) error {
+			var err error
+			claimed, err = store.ClaimPurgeableBlob(ctx, tx, sha)
+			return err
+		}); err != nil {
+			log.Printf("[janitor] blob claim %s…: %v", sha[:12], err)
 			continue
 		}
-		if _, err := j.Store.Pool.Exec(ctx, `delete from mail.blob where sha256=$1`, sha); err != nil {
-			log.Printf("[janitor] blob row delete %s…: %v", sha[:12], err)
+		if !claimed {
+			continue // re-referenced since the listing, or claimed by another janitor
 		}
+		if err := j.Blobs.Delete(ctx, sha); err != nil {
+			log.Printf("[janitor] blob delete %s…: %v", sha[:12], err)
+			_ = j.Store.WithTx(ctx, func(tx store.Tx) error { return store.UnclaimPurgeableBlob(ctx, tx, sha) })
+			continue
+		}
+		if err := j.Store.WithTx(ctx, func(tx store.Tx) error {
+			return store.DeleteClaimedBlob(ctx, tx, sha)
+		}); err != nil {
+			log.Printf("[janitor] blob row delete %s…: %v", sha[:12], err)
+			continue
+		}
+		gone++
 	}
-	if len(shas) > 0 {
-		log.Printf("[janitor] garbage-collected %d blob(s)", len(shas))
+	if gone > 0 {
+		log.Printf("[janitor] garbage-collected %d blob(s)", gone)
 	}
 }

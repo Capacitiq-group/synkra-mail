@@ -23,8 +23,18 @@ func PutBlob(ctx context.Context, tx pgx.Tx, sha string, size int64) error {
 }
 
 func AddBlobRef(ctx context.Context, tx pgx.Tx, sha string) error {
-	_, err := tx.Exec(ctx, `update mail.blob set refcount = refcount + 1, purge_after = null where sha256=$1`, sha)
-	return err
+	tag, err := tx.Exec(ctx, `update mail.blob set refcount = refcount + 1, purge_after = null
+                where sha256=$1 and purge_claimed_at is null`, sha)
+	if err != nil {
+		return err
+	}
+	// Fix-list item 25: the row exists but the GC holds a purge claim on it —
+	// the file is about to disappear, so this content must not be referenced.
+	// The caller's insert tx fails with 451 instead of storing a dead blob.
+	if tag.RowsAffected() == 0 {
+		return ErrBlobPurging
+	}
+	return nil
 }
 
 func ReleaseBlobRef(ctx context.Context, tx pgx.Tx, sha string) error {
@@ -51,6 +61,37 @@ func ListPurgeableBlobs(ctx context.Context, q Querier, limit int) ([]string, er
 		out = append(out, sha)
 	}
 	return out, rows.Err()
+}
+
+// ErrBlobPurging: the GC holds a claim on this blob (fix-list item 25) —
+// its file is being deleted; content must not be referenced again.
+var ErrBlobPurging = errors.New("blob is being garbage-collected")
+
+// ClaimPurgeableBlob atomically re-checks the refcount inside the delete
+// transaction (fix-list item 25) and stamps the GC tombstone. Only one
+// janitor wins; concurrent AddBlobRef is refused while the claim stands.
+func ClaimPurgeableBlob(ctx context.Context, tx pgx.Tx, sha string) (bool, error) {
+	tag, err := tx.Exec(ctx, `update mail.blob set purge_claimed_at = now()
+                where sha256=$1 and refcount <= 0 and purge_after is not null
+                  and purge_after < now() and purge_claimed_at is null`, sha)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// UnclaimPurgeableBlob rolls the tombstone back (file delete failed — the
+// blob stays usable for a future pass).
+func UnclaimPurgeableBlob(ctx context.Context, tx pgx.Tx, sha string) error {
+	_, err := tx.Exec(ctx, `update mail.blob set purge_claimed_at = null where sha256=$1`, sha)
+	return err
+}
+
+// DeleteClaimedBlob removes the row after the file delete succeeded; the
+// claim is the guard, so only the winning janitor deletes.
+func DeleteClaimedBlob(ctx context.Context, tx pgx.Tx, sha string) error {
+	_, err := tx.Exec(ctx, `delete from mail.blob where sha256=$1 and purge_claimed_at is not null`, sha)
+	return err
 }
 
 // ---- threads ----
