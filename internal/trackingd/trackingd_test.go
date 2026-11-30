@@ -10,9 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	netliburl "net/url"
 	"net/http"
 	"net/http/httptest"
+	netliburl "net/url"
 	"strings"
 	"testing"
 

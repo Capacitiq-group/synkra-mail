@@ -215,15 +215,27 @@ func TestUnsubscribeRoundTrip(t *testing.T) {
 		t.Fatalf("List-Unsubscribe header missing in the delivered message")
 	}
 
-	// Click it: the tracker verifies the HMAC and the core suppresses.
+	// Click it: GET (what scanners fire) only shows the confirmation page —
+	// fix-list item 27 made the automatic action POST-only (RFC 8058).
 	resp, err := http.Get(unsubURL)
 	if err != nil {
 		t.Fatalf("unsubscribe GET: %v", err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 || !strings.Contains(string(b), "Unsubscribed") {
-		t.Fatalf("unsubscribe page: %d %s", resp.StatusCode, b)
+	if resp.StatusCode != 200 || !strings.Contains(string(b), "Confirm unsubscribe") || strings.Contains(string(b), "<h1>Unsubscribed") {
+		t.Fatalf("GET must be a confirmation page: %d %s", resp.StatusCode, b)
+	}
+	// The human confirms: POST performs the one-click unsubscribe.
+	preq, _ := http.NewRequest(http.MethodPost, unsubURL, nil)
+	presp, err := http.DefaultClient.Do(preq)
+	if err != nil {
+		t.Fatalf("unsubscribe POST: %v", err)
+	}
+	defer presp.Body.Close()
+	pb, _ := io.ReadAll(presp.Body)
+	if presp.StatusCode != 200 || !strings.Contains(string(pb), "Unsubscribed") {
+		t.Fatalf("unsubscribe POST page: %d %s", presp.StatusCode, pb)
 	}
 	// The tracker forwards the event asynchronously; poll briefly.
 	suppressed := false

@@ -43,8 +43,8 @@ type stsPolicy struct {
 }
 
 const (
-	stsDNSName    = "_mta-sts."   // + domain
-	stsHost       = "mta-sts."    // + domain
+	stsDNSName    = "_mta-sts." // + domain
+	stsHost       = "mta-sts."  // + domain
 	stsPath       = "/.well-known/mta-sts.txt"
 	stsMaxAgeCap  = 24 * time.Hour
 	stsFetchLimit = 64 * 1024
