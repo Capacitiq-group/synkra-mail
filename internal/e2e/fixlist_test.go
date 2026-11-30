@@ -580,6 +580,14 @@ func (s *stack) createMailboxRow(t *testing.T, orgID uuid.UUID, name string) str
 func TestV2N3CrossTenantAddressRefused(t *testing.T) {
 	s := boot(t)
 	orgA, _, loginA, pwA := s.provisionTenant(t, "xa")
+	// The domain-lifecycle store test asserts lookup behaviour across ALL
+	// domains in the shared test DB — this test's rows must not outlive it.
+	t.Cleanup(func() {
+		s.st.Pool.Exec(context.Background(), `delete from mail.address where domain_id=(select id from mail.domain where name='xa.test')`)
+		s.st.Pool.Exec(context.Background(), `delete from mail.domain where name='xa.test'`)
+		s.st.Pool.Exec(context.Background(), `delete from mail.folder where mailbox_id in (select id from mail.mailbox where name in ('bmb','amb'))`)
+		s.st.Pool.Exec(context.Background(), `delete from mail.mailbox where name in ('bmb','amb')`)
+	})
 	orgB, _, loginB, pwB := s.provisionTenant(t, "xb")
 	tokenA := s.login(t, loginA, pwA)
 	_ = loginB

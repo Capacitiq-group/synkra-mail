@@ -444,7 +444,7 @@ func (s *Server) handleCreateOrgAddress(w http.ResponseWriter, r *http.Request) 
 		targets = append(targets, a.MailboxID)
 	}
 	for _, m := range members {
-		if mid, perr := uuid.Parse(m); perr == nil {
+		if mid, perr := store.ParseMailboxID(m); perr == nil {
 			targets = append(targets, mid)
 		}
 	}

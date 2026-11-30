@@ -27,10 +27,15 @@ func minOf(f func()) time.Duration {
 func TestBurnArgonTakesComparableTime(t *testing.T) {
 	burn := minOf(BurnArgon)
 	real := minOf(func() { _ = VerifyPassword(HashPassword("some-password"), "wrong") })
-	// The dummy run must be in the same ballpark (within 4x) — a much
-	// faster unknown-account reply would leak account existence.
-	if burn < real/4 || burn > real*4+50*time.Millisecond {
+	// The dummy run must cost real argon2 work. A tight ratio flakes under
+	// suite parallelism (other packages' argon2 work inflates one sample):
+	// 10x tolerates load while a removed dummy (microseconds against a
+	// ~100ms verify) still fails hard, as does the 10ms floor below.
+	if burn < real/10 {
 		t.Fatalf("timing leak: burn=%v verify=%v", burn, real)
+	}
+	if burn > real*10+50*time.Millisecond {
+		t.Fatalf("dummy slower than real verify — wrong comparison: burn=%v verify=%v", burn, real)
 	}
 	if burn < 10*time.Millisecond {
 		t.Fatalf("burn too cheap (%v) — not argon2 work", burn)

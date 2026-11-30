@@ -203,6 +203,15 @@ func CountOrgOwners(ctx context.Context, q Querier, orgID uuid.UUID) (int, error
 	return n, err
 }
 
+// ParseMailboxID accepts a typed ("mb_<uuid>") or bare mailbox id and
+// returns the bare uuid (fix-list v2 N3: console surfaces pass typed ids).
+func ParseMailboxID(s string) (uuid.UUID, error) {
+	if i := strings.IndexByte(s, '_'); i >= 0 {
+		s = s[i+1:]
+	}
+	return uuid.Parse(s)
+}
+
 // MailboxInOrg reports whether the mailbox belongs to the org (fix-list v2
 // N3): cross-tenant mailbox references must be refused, not just unreachable.
 func MailboxInOrg(ctx context.Context, q Querier, mailboxID, orgID uuid.UUID) (bool, error) {
@@ -223,7 +232,7 @@ func SetAddressMembers(ctx context.Context, tx pgx.Tx, orgID, addressID uuid.UUI
 	}
 	if kind == "group" {
 		for _, m := range members {
-			mid, perr := uuid.Parse(m)
+			mid, perr := ParseMailboxID(m)
 			if perr != nil {
 				return fmt.Errorf("group member %q is not a mailbox id", m)
 			}
