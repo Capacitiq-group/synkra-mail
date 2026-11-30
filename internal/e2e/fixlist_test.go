@@ -562,3 +562,60 @@ func TestFix30EmailVerificationSetsFlag(t *testing.T) {
 		t.Fatal("email_verified_at still null after verification")
 	}
 }
+
+// Fix-list v2 N3: an org admin must not point an org address at another
+// org's mailbox (role/catch_all target or group members) — that is a
+// cross-tenant read via fan-out.
+func (s *stack) createMailboxRow(t *testing.T, orgID uuid.UUID, name string) string {
+	t.Helper()
+	m := &model.Mailbox{ID: uuid.New(), OrgID: orgID, Kind: "user", Name: name}
+	if err := s.st.WithTx(context.Background(), func(tx store.Tx) error {
+		return store.CreateMailbox(context.Background(), tx, m)
+	}); err != nil {
+		t.Fatalf("create mailbox %s: %v", name, err)
+	}
+	return m.ID.String()
+}
+
+func TestV2N3CrossTenantAddressRefused(t *testing.T) {
+	s := boot(t)
+	orgA, _, loginA, pwA := s.provisionTenant(t, "xa")
+	orgB, _, loginB, pwB := s.provisionTenant(t, "xb")
+	tokenA := s.login(t, loginA, pwA)
+	_ = loginB
+	_ = pwB
+
+	// Mailboxes are provisioned in the store; grab one per org.
+	mbB := s.createMailboxRow(t, orgB.ID, "bmb")
+	domA := uuid.New()
+	if _, err := s.st.Pool.Exec(context.Background(),
+		`insert into mail.domain (id, org_id, name, is_platform, status, ownership_token,
+		dkim_selector, dkim_private_pem, dkim_public_txt, verified_at, reverify_due_at)
+		values ($1,$2,'xa.test',false,'verified','tok','sel','pem','txt', now() - interval '365 days', now() - interval '1 day')`,
+		domA, orgA.ID); err != nil {
+		t.Fatalf("org A domain: %v", err)
+	}
+	mbA := s.createMailboxRow(t, orgA.ID, "amb")
+
+	// group with a foreign member mailbox → refused
+	st, resp, _ := s.apiReq(t, "POST", "/api/v1/org/addresses", tokenA, map[string]any{
+		"local": "grp", "domain_id": domA, "kind": "group", "members": []string{mbB},
+	}, nil)
+	if st == 200 || st == 201 {
+		t.Fatalf("cross-tenant group member accepted: %d %v", st, resp)
+	}
+	// role with a foreign target mailbox → refused
+	st, _, _ = s.apiReq(t, "POST", "/api/v1/org/addresses", tokenA, map[string]any{
+		"local": "role", "domain_id": domA, "kind": "role", "mailbox_id": mbB,
+	}, nil)
+	if st == 200 || st == 201 {
+		t.Fatalf("cross-tenant role target accepted: %d", st)
+	}
+	// own mailbox → accepted
+	st, resp2, _ := s.apiReq(t, "POST", "/api/v1/org/addresses", tokenA, map[string]any{
+		"local": "grp", "domain_id": domA, "kind": "group", "members": []string{mbA},
+	}, nil)
+	if st != 200 && st != 201 {
+		t.Fatalf("own-org group refused: %d %v", st, resp2)
+	}
+}

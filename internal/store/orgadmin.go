@@ -195,8 +195,39 @@ func AddressMembers(ctx context.Context, q Querier, addressID uuid.UUID) ([]stri
 	return out, nil
 }
 
-// SetAddressMembers replaces a group/distribution member list.
+// MailboxInOrg reports whether the mailbox belongs to the org (fix-list v2
+// N3): cross-tenant mailbox references must be refused, not just unreachable.
+func MailboxInOrg(ctx context.Context, q Querier, mailboxID, orgID uuid.UUID) (bool, error) {
+	var n int
+	err := q.QueryRow(ctx, `select count(*) from mail.mailbox where id=$1 and org_id=$2`, mailboxID, orgID).Scan(&n)
+	return n == 1, err
+}
+
+// SetAddressMembers replaces a group/distribution member list. Group members
+// are mailbox ids and must all belong to the caller's org (fix-list v2 N3:
+// an org A admin could previously add org B mailboxes and read their mail
+// through fan-out).
 func SetAddressMembers(ctx context.Context, tx pgx.Tx, orgID, addressID uuid.UUID, members []string) error {
+	var kind string
+	err := tx.QueryRow(ctx, `select kind from mail.address where id=$1 and org_id=$2`, addressID, orgID).Scan(&kind)
+	if err != nil {
+		return ErrNotFound
+	}
+	if kind == "group" {
+		for _, m := range members {
+			mid, perr := uuid.Parse(m)
+			if perr != nil {
+				return fmt.Errorf("group member %q is not a mailbox id", m)
+			}
+			inOrg, err := MailboxInOrg(ctx, tx, mid, orgID)
+			if err != nil {
+				return err
+			}
+			if !inOrg {
+				return fmt.Errorf("mailbox %s does not belong to this org", m)
+			}
+		}
+	}
 	membersJSON, _ := json.Marshal(members)
 	ct, err := tx.Exec(ctx, `update mail.address set members=$3 where id=$1 and org_id=$2 and kind in ('group','distribution')`,
 		addressID, orgID, membersJSON)

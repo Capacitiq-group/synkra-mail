@@ -412,7 +412,28 @@ func (s *Server) handleCreateOrgAddress(w http.ResponseWriter, r *http.Request) 
 			members = append(members, strings.ToLower(m))
 		}
 	}
+	// Fix-list v2 N3: the role/catch_all target and every group member must
+	// belong to the caller's org — checked inside the transaction so a
+	// concurrent mailbox move cannot slip between check and use.
+	targets := []uuid.UUID{}
+	if a.MailboxID != uuid.Nil {
+		targets = append(targets, a.MailboxID)
+	}
+	for _, m := range members {
+		if mid, perr := uuid.Parse(m); perr == nil {
+			targets = append(targets, mid)
+		}
+	}
 	err = s.Store.WithTx(r.Context(), func(tx store.Tx) error {
+		for _, t := range targets {
+			inOrg, terr := store.MailboxInOrg(r.Context(), tx, t, ac.User.OrgID)
+			if terr != nil {
+				return terr
+			}
+			if !inOrg {
+				return fmt.Errorf("mailbox %s does not belong to this org", t)
+			}
+		}
 		return store.CreateAddressFull(r.Context(), tx, a, members)
 	})
 	if err != nil {
