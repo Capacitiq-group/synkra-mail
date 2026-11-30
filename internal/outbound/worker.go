@@ -451,6 +451,13 @@ func (w *Worker) rejectJob(ctx context.Context, j *model.DeliveryJob, org *model
 // recipient address is healthy — suppressing it would poison the customer's
 // list (audit item 18). Bounce to the sender, alert the owner, never suppress,
 // never feed the hard-bounce breaker.
+//
+// Fix-list item 24: policy rejects are otherwise invisible to every limiter,
+// so a honeypot MX that 5.7.1s everything would keep the mailbox sending
+// forever. Count them; past policyRejectCap in 24h the mailbox pauses like a
+// breaker trip (owners see the console message and can resume).
+const policyRejectCap = 25
+
 func (w *Worker) policyReject(ctx context.Context, j *model.DeliveryJob, org *model.Org, code int, msg string) error {
 	err := w.Pipeline.Store.WithTx(ctx, func(tx store.Tx) error {
 		if err := store.BounceJob(ctx, tx, j.ID, j.Attempts+1, fmt.Sprintf("%d", code), msg); err != nil {
@@ -469,6 +476,14 @@ func (w *Worker) policyReject(ctx context.Context, j *model.DeliveryJob, org *mo
 		})
 		if err := store.RecordRateEvent(ctx, tx, org.ID, &j.MailboxID, "policy_reject", string(detail)); err != nil {
 			return err
+		}
+		// Fix-list item 24: capped escalation.
+		if n, cerr := store.CountRateEvents(ctx, tx, org.ID, &j.MailboxID, "policy_reject", 24*time.Hour); cerr == nil && n >= policyRejectCap {
+			if perr := store.SetMailboxSendStatus(ctx, tx, j.MailboxID, "paused_bounces",
+				fmt.Sprintf("policy-rejection cap reached (%d in 24h) — sending paused; check IP reputation", n)); perr == nil {
+				bd, _ := json.Marshal(map[string]any{"policy_rejects": n, "window": "24h", "cap": policyRejectCap})
+				_ = store.RecordRateEvent(ctx, tx, org.ID, &j.MailboxID, "bounce_breaker", string(bd))
+			}
 		}
 		return recordJobEvent(ctx, tx, j, "bounced", fmt.Sprintf("%d", code), "policy: "+msg)
 	})

@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"synkra.email/mail/internal/ids"
+	"synkra.email/mail/internal/mimeutil"
 	"synkra.email/mail/internal/model"
+	"synkra.email/mail/internal/outbound"
 	"synkra.email/mail/internal/store"
 )
 
@@ -467,5 +469,59 @@ func TestFix22DataRetryDedupe(t *testing.T) {
 	items, _ := store.ListItems(context.Background(), s.st.Pool, inbox.ID, 0, 0xffffffff)
 	if len(items) != 1 {
 		t.Fatalf("inbox after retry: %d items, want 1 (dedupe failed)", len(items))
+	}
+}
+
+// policyRejectTransport: every recipient is refused with our own reputation
+// problem (5.7.x), so recipients must NOT be suppressed — but the mailbox
+// must still trip the capped breaker (fix-list item 24).
+type policyRejectTransport struct{}
+
+func (policyRejectTransport) Deliver(_ context.Context, _, _ string, _ []byte) (int, string, error) {
+	return 554, "5.7.1 Service unavailable, client host blocked", nil
+}
+
+func TestFix24PolicyRejectCapPausesMailbox(t *testing.T) {
+	s := boot(t)
+	org, user, _, _ := s.provisionTenant(t, "polcap")
+	primary, _ := s.primaryAddressFor(user)
+	ctx := context.Background()
+
+	mb, err := s.ownMailbox(user)
+	if err != nil {
+		t.Fatalf("mailbox: %v", err)
+	}
+
+	// Seed 24 prior policy rejections inside the cap window; the next one
+	// crosses the cap.
+	if err := s.st.WithTx(ctx, func(tx store.Tx) error {
+		for i := 0; i < 24; i++ {
+			if err := store.RecordRateEvent(ctx, tx, org.ID, &mb.ID, "policy_reject", `{"seed":true}`); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed events: %v", err)
+	}
+
+	if _, _, err := s.pipeline.ComposeAndQueue(ctx, user.ID, org.ID, outbound.ComposeInput{
+		From: mimeutil.Addr{Email: primary}, To: []mimeutil.Addr{{Email: "honeypot@blocked.example"}},
+		Subject: "cap", Text: "x",
+	}); err != nil {
+		t.Fatalf("queue: %v", err)
+	}
+
+	prev := s.worker.Transport
+	s.worker.Transport = policyRejectTransport{}
+	s.drainWith(t, s.worker, uuid.Nil)
+	s.worker.Transport = prev
+
+	got, err := store.GetMailbox(ctx, s.st.Pool, mb.ID)
+	if err != nil {
+		t.Fatalf("mailbox: %v", err)
+	}
+	if got.SendStatus != "paused_bounces" {
+		t.Fatalf("send status after cap = %q, want paused_bounces", got.SendStatus)
 	}
 }

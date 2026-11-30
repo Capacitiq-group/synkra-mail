@@ -251,6 +251,17 @@ func RecordRateEvent(ctx context.Context, tx pgx.Tx, orgID uuid.UUID, mailboxID 
 	return err
 }
 
+// CountRateEvents: how many `kind` events the mailbox/org logged inside the
+// window (fix-list item 24: policy rejects feed a capped breaker escalation).
+func CountRateEvents(ctx context.Context, tx pgx.Tx, orgID uuid.UUID, mailboxID *uuid.UUID, kind string, window time.Duration) (int, error) {
+	var n int
+	err := tx.QueryRow(ctx, `select count(*) from mail.rate_event
+                where org_id=$1 and kind=$2 and created_at > $3::timestamptz
+                  and (mailbox_id = $4 or ($4 is null and mailbox_id is null))`,
+		orgID, kind, time.Now().Add(-window), optUUID(mailboxID)).Scan(&n)
+	return n, err
+}
+
 // ListSuppressionAll lists suppressions across orgs (admin console, register §2.4).
 func ListSuppressionAll(ctx context.Context, q Querier, limit int) ([]model.Suppression, error) {
 	rows, err := q.Query(ctx, `select org_id, email, reason, created_at from mail.suppression order by created_at desc limit $1`, limit)
