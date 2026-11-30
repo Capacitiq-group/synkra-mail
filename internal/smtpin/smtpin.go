@@ -78,35 +78,44 @@ type cappedListener struct {
 	sem chan struct{}
 }
 
+// Fix-list v2 N1: returning an over-cap error from Accept killed the whole
+// process (go-smtp Serve exits on a non-temporary accept error, and main.go
+// log.Fatalf'd it) — one client exceeding the per-IP cap took down SMTP, IMAP
+// and the API together. Excess connections are now closed here and Accept
+// keeps looping; errTooManyFromIP stays only as a marked-temporary second
+// line of defence and is never returned.
 func (c *cappedListener) Accept() (net.Conn, error) {
-	conn, err := c.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	// Per-source fairness (fix-list item 19): one IP cannot hold the whole
-	// inbound cap — excess connections are closed immediately (421).
-	ip := ""
-	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-		ip = ta.IP.String()
-	}
-	if ip != "" && !acquireConn(ip) {
-		conn.Close()
-		return nil, errTooManyFromIP
-	}
-	c.sem <- struct{}{}
-	return &cappedConn{Conn: conn, release: func() {
-		if ip != "" {
-			releaseConn(ip)
+	for {
+		conn, err := c.Listener.Accept()
+		if err != nil {
+			return nil, err
 		}
-		<-c.sem
-	}}, nil
+		ip := ""
+		if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+			ip = ta.IP.String()
+		}
+		if ip != "" && !acquireConn(ip) {
+			// Per-source fairness (fix-list item 19): one IP cannot hold the
+			// whole inbound cap — close immediately and keep serving others.
+			_ = conn.Close()
+			continue
+		}
+		c.sem <- struct{}{}
+		return &cappedConn{Conn: conn, release: func() {
+			if ip != "" {
+				releaseConn(ip)
+			}
+			<-c.sem
+		}}, nil
+	}
 }
 
 var errTooManyFromIP = &net.OpError{Op: "accept", Err: errTooManyFromIPInner{}}
 
 type errTooManyFromIPInner struct{}
 
-func (errTooManyFromIPInner) Error() string { return "too many connections from source ip" }
+func (errTooManyFromIPInner) Error() string   { return "too many connections from source ip" }
+func (errTooManyFromIPInner) Temporary() bool { return true }
 
 type cappedConn struct {
 	net.Conn

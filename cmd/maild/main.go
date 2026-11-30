@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -321,7 +322,10 @@ func main() {
 	case <-ctx.Done():
 		log.Printf("shutting down")
 	case err := <-errCh:
-		if err != nil {
+		// Fix-list v2 N1: a transient accept error (throttling, temporary
+		// refusal) must never kill every role in the process; a clean
+		// listener close during shutdown is not an error at all.
+		if err != nil && !errors.Is(err, net.ErrClosed) && !isTemporaryErr(err) {
 			log.Fatalf("server error: %v", err)
 		}
 	}
@@ -398,4 +402,11 @@ func withMiddleware(h http.Handler, trustProxy bool) http.Handler {
 	r.Use(chimw.Recoverer)
 	r.Mount("/", h)
 	return r
+}
+
+// isTemporaryErr reports whether a listener/server error is transient
+// (fix-list v2 N1): such errors are logged and survived, not fatal.
+func isTemporaryErr(err error) bool {
+	var t interface{ Temporary() bool }
+	return errors.As(err, &t) && t.Temporary()
 }
