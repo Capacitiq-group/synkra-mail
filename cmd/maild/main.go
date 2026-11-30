@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"log"
 	"net"
 	"net/http"
@@ -47,10 +48,13 @@ import (
 
 func main() {
 	// Dockerfile HEALTHCHECK (fix-list item 38): exit fast before any server
-	// boot when invoked with -healthcheck; the container monitor uses it.
+	// Fix-list v2 N19: -healthcheck used to print "ok" without checking
+	// anything, so a dead container passed forever. It now loads the config,
+	// pings Postgres and dials every listener this process should be
+	// serving; any failure exits non-zero.
 	for _, a := range os.Args[1:] {
 		if a == "-healthcheck" || a == "--healthcheck" {
-			fmt.Println("ok")
+			runHealthcheck()
 			return
 		}
 	}
@@ -425,6 +429,41 @@ func withMiddleware(h http.Handler, trustProxy bool) http.Handler {
 	r.Use(chimw.Recoverer)
 	r.Mount("/", h)
 	return r
+}
+
+// runHealthcheck is the container HEALTHCHECK (fix-list v2 N19): config,
+// database and listeners are actually probed; silence means every probe
+// passed. Any failure prints and exits 1.
+func runHealthcheck() {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Println("config: ", err)
+		os.Exit(1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, cfg.DB.URL)
+	if err != nil {
+		fmt.Println("db: ", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil {
+		fmt.Println("db ping: ", err)
+		os.Exit(1)
+	}
+	for _, addr := range []string{cfg.HTTPAddr, cfg.SMTPInAddr, cfg.SubmissionAddr, cfg.IMAPAddr} {
+		if addr == "" {
+			continue
+		}
+		c, derr := net.DialTimeout("tcp", addr, 2*time.Second)
+		if derr != nil {
+			fmt.Printf("listener %s: %v\n", addr, derr)
+			os.Exit(1)
+		}
+		_ = c.Close()
+	}
+	fmt.Println("ok")
 }
 
 // isTemporaryErr reports whether a listener/server error is transient

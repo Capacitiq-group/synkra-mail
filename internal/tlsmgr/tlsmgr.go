@@ -48,11 +48,12 @@ func (e *entry) Load() error {
 	if err != nil {
 		return err
 	}
-	cm, km, serr := modTimes(e.certFile, e.keyFile)
-	if serr == nil {
+	// Fix-list v2 N16: certMod/keyMod are read by concurrent handshakes —
+	// they move under the same mutex as the certificate itself.
+	e.mu.Lock()
+	if cm, km, serr := modTimes(e.certFile, e.keyFile); serr == nil {
 		e.certMod, e.keyMod = cm, km
 	}
-	e.mu.Lock()
 	e.cert = &cert
 	e.mu.Unlock()
 	return nil
@@ -66,7 +67,7 @@ func (e *entry) Reload() error { return e.Load() }
 // handshake cheap), so renewals land without a restart.
 func (e *entry) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	e.mu.RLock()
-	cert, checked := e.cert, e.checked
+	cert, checked, cm, km := e.cert, e.checked, e.certMod, e.keyMod
 	e.mu.RUnlock()
 	if cert == nil {
 		if err := e.Load(); err != nil {
@@ -76,8 +77,8 @@ func (e *entry) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, er
 		cert = e.cert
 		e.mu.RUnlock()
 	} else if time.Since(checked) > time.Second {
-		cm, km, err := modTimes(e.certFile, e.keyFile)
-		if err == nil && (!cm.Equal(e.certMod) || !km.Equal(e.keyMod)) {
+		cmNow, kmNow, err := modTimes(e.certFile, e.keyFile)
+		if err == nil && (!cmNow.Equal(cm) || !kmNow.Equal(km)) {
 			if rerr := e.Reload(); rerr != nil {
 				log.Printf("[tlsmgr] reload failed, serving previous certificate: %v", rerr)
 			} else {
