@@ -66,3 +66,12 @@ manageable first release.
 2. `synkra.email` DNS ownership verification ( registrar/DNS control check).
 3. Contabo §8.4 checklist: outbound port 25 in writing, self-service rDNS,
    IP reputation pre-check on the additional IP, backup-scope confirmation.
+
+## Fix-list pass 2 decisions (30 Nov 2026)
+
+| Decision | Choice | Why |
+| --- | --- | --- |
+| DANE (RFC 7672) on outbound | **Deferred** | Honouring TLSA records without a DNSSEC-validating stub resolver is worse than not honouring them (an attacker strips the TLSA answer). Go's resolver does not validate DNSSEC. Enforce-mode MTA-STS closes the same downgrade for publishing domains. Revisit with a validating resolver (unbound sidecar) in Stage-B. |
+| IMAP incremental NOTIFY diff | **Deferred** (item 36 partial: connection cap + idle deadline shipped) | `applyAndDiff` reload is correct but O(folder); incremental UID-diff is a performance refactor, not a correctness gap. |
+| Frontend token storage | **Deferred** (item 37) | httpOnly-cookie migration touches the whole auth surface; needs its own reviewed pass with CSRF. localStorage + short-lived sessions stands for now. |
+| Missing-feature gates | **Documented, not hidden** | Password reset (no mail-out flow), public signup, 465, plus-addressing: stay visible as open items in LAUNCH_READINESS §5 rather than being silently disabled. |

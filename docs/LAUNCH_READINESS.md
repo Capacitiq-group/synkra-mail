@@ -31,7 +31,7 @@ submission, IMAP, worker, tracker — against a disposable Postgres).
 | 10 | Outbound SSRF | **fixed + tested** | Address literals refused end-to-end (`ValidAddress` + `pickMXHosts`); every MX target is resolved and checked against RFC 1918 / loopback / link-local / CGNAT / benchmark space before dialling (`egressAllowed`). `TestEgressFilterRefusesPrivateSpace`. |
 | 11 | Domain handling flaws | **fixed** | Registration is org-admin-only with a per-org cap; RSA key generation moved **outside** the transaction; real FQDN validation (`ValidDomainName`); unverified registrations expire (janitor releases the name — the unique constraint is now partial on live rows); verified domains re-verify yearly (alert → grace → disable). |
 | 12 | Role-address squatting | **fixed** | Reserved locals extended to `dmarc`, `dmarc-reports`, `noreply`, `no-reply`, `donotreply`, `mailer-daemon`, `root`, `support`, `help`, `billing`, `notifications`, `administrator` on the platform domain. Cross-tenant local-part collisions no longer exist as a confusion: login e-mails are **globally unique** (schema, item 13). |
-| 13 | E-mail not globally unique; no verification | **fixed + tested** | `user_email_global_idx` makes the login identity globally unique (the ambiguous-login resolver stays as a fail-safe); `mail.verification_token` + `/me/verify-email` + `/auth/verify-email` implement the verification flow. Test updated to the new invariant. |
+| 13 | E-mail not globally unique; no verification | **fixed + tested** | `user_email_global_idx` makes the login identity globally unique (the ambiguous-login resolver stays as a fail-safe); `mail.verification_token` + `/me/verify-email` + `/auth/verify-email` implement the verification flow. **Fix-list pass 2 (item 30):** the token is now actually mailed in prod (`postmaster@` via the pipeline; honest 503 on queue failure), consuming the token stamps `email_verified_at` (it was never written before), and prod `/send` refuses unverified senders. `TestFix30EmailVerificationSetsFlag`. |
 | 14 | Viewer can write | **fixed + tested** | `MailboxAccessWrite` (owner/member) gates flags, move, delete, folder create/delete and thread writes; `MailboxMemberRole` fixed and used. `TestViewerCannotWrite`. |
 | 15 | Alias limit bypass | **fixed** | Aliases and forwards share the plan limit; `forward_target` must be a valid address. |
 | 16 | Thread note/assign unscoped | **fixed** | Writes need write-level membership of the thread's mailboxes; the assignee must have mailbox access (which pins the org). |
@@ -62,7 +62,7 @@ submission, IMAP, worker, tracker — against a disposable Postgres).
 ## 5. Missing features — honest state
 
 - **Auth/account:** MFA (done), session list + revoke (done), e-mail verification (done). **Still open:** public signup, password reset (token table exists, the mail-out flow does not), user disable/remove surface beyond suspend, MFA recovery codes.
-- **Mail handling:** plus-addressing still gets a 550; vacation/Sieve/autoconfig/MTA-STS *hosting* (the record is published, the HTTPS policy file is not) remain open.
+- **Mail handling:** plus-addressing still gets a 550; vacation/Sieve/autoconfig remain open. **MTA-STS outbound** is now enforced for publishing domains (fix-list item 26: TXT probe, HTTPS policy fetch, cache, enforce mode — DANE is deliberately deferred, see DECISIONS.md); MTA-STS *hosting* (the HTTPS policy file for our own domain) is still open.
 - **Protocols/platform:** port 465 (`SubmissionTLSAddr`) still unserved; API TLS still terminates at the proxy; ACME reload still needs a restart. Deliberate: single-VPS Stage-A topology.
 - **Operations:** CI, Dockerfile, Makefile, backup tooling and alerting landed in phase 3. Metrics/access-log/request-id-correlation remain open (logs are `log.Printf`; the error envelope already carries a request id).
 
@@ -70,7 +70,7 @@ submission, IMAP, worker, tracker — against a disposable Postgres).
 
 - Error codes: `invalid_credentials` misuse for bad IDs replaced with `invalid_request`/`not_found`; duplicate detection still matches error text in two handlers (parameterized SQL everywhere — unchanged, correct).
 - `parseIDParam` now genuinely enforces the id prefix (it did since phase 1 — audit was stale).
-- No CHECK constraints / row-level security yet: tenancy still depends on handler checks (all verified). This is the biggest *architectural* gap that remains.
+- **Fix-list pass 2 (item 33):** composite-key FKs (`mailbox(id, org_id)` unique + `message`/`delivery_job` org-binding FKs) now make cross-tenant rows impossible at the DB level; the tenancy invariant is provable, not just handler-checked. Full RLS remains a Stage-B item.
 
 ## 7. What this means for launch
 
