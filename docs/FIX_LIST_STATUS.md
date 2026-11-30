@@ -79,3 +79,30 @@ commit message; the consolidated table is below.
   were fixed and re-run.
 - Full `make check` + a fresh full-e2e pass on the final tree is the one
   remaining gate before release — run `SYNKRA_MAIL_TEST_URL=... make check`.
+
+
+## Fix-list v2 re-audit (30 Nov 2026) — status
+
+Code-only re-audit by the auditor; items fixed in this pass, one commit each:
+
+| Item | Status | Where proven |
+| --- | --- | --- |
+| N1 | **fixed + tested** | `cappedListener.Accept` closes over-cap connections and keeps looping (a single client can no longer kill the process); `main.go` never `log.Fatalf`s on temporary listener errors. `TestOverCapDoesNotKillServer`. |
+| N2 | **fixed + tested** | Real 465/993 implicit-TLS listeners wired in `cmd/maild/main.go` (guarded by `TLSEnabled`); the status row for audit item 5 above is corrected. `TestSubmissionImplicitTLSHandshake`, `TestIMAPImplicitTLSHandshake`. |
+| N3 | **fixed + tested** | Org address create + member set verify every mailbox id belongs to the caller's org inside the transaction. `TestV2N3CrossTenantAddressRefused`. |
+| N4 + N11 | **fixed + tested** | Role hierarchy: admins cannot act on owners, role changes are owner-only, the last owner cannot be demoted. `TestV2N4RoleHierarchyMatrix`. |
+| N5 + N10 | **fixed + tested** | `orgConsoleGuard` covers every `/org/*` route: admin-only, anti-impersonation, default-deny API-key scopes (GET=read, mutations=write). `TestV2N5ConsoleGuardScopes`. |
+| N6 | **fixed** | `genTempPassword` is 16 chars from `crypto/rand` (was `time.Now().UnixNano()` — fully predictable). Reset-link-on-first-login flow remains open (see remaining). |
+| N7 | **fixed** | IP allowlist uses the shared trusted-proxy-aware `remoteIP` and fails closed on any parse/lookup error. |
+| N8 | **fixed (SSRF part)** | SSO metadata test uses the vetted dialer, refuses redirects, caps the response. SSO is still not enforced at login — documented in DECISIONS.md (build or hide before launch). |
+| N9 | **fixed** | Audit rows carry the real impersonation flag (`ac.Impersonating()`, no more hardcoded `false`); a non-empty reason was already required to start impersonation (re-verified). |
+| N12 | **fixed + tested indirectly** | MTA-STS fetch: vetted dialer, no redirects, full bounded read (multi-chunk policies no longer truncated), bounded policy cache with expiry sweep. |
+| N14 | **fixed + tested** | DNSBL accepts only 127.0.0.0/8 listings, treats 127.255.255.x as an error, cache is bounded with expiry sweep. `TestV2N14DNSBLListingJudgement`, `TestV2N14DNSBLCacheBounded`. |
+| N15 | **fixed + tested** | Login lockout counts (email, ip) pairs — third-party failures cannot lock a victim out; partial index added (migration 016). `TestV2N15LockoutIsPerSourceIP`. |
+| N16 | **fixed + tested** | tlsmgr modtimes moved under the entry mutex; concurrent handshake+reload test run under `-race`. `TestConcurrentHandshakeAndReload`. |
+| N19 | **fixed** | `-healthcheck` loads config, pings Postgres, dials every configured listener; non-zero exit on any failure. |
+| N20 | **resolved (removed)** | `deploy/alerts.yml` referenced `synkra_*` metrics that no endpoint exports — deleted per the audit's alternative; decision recorded. |
+
+**Verified without changes:** item 7 (egress vetted dialer used by migrator probe and worker), item 13 (webhook amount/currency match the invoice; signature check from item 11), item 16 (TOTP reuse guard persists the last window per user — `Get/SetTOTPLastWindow`; the v2 audit read a pre-fix snapshot), N21 (Dockerfile `EXPOSE 993` is now truthful after N2).
+
+**Still open:** N6 residual (force-change + emailed reset link), N8 residual (SSO enforcement at login), N17 (tarpit concurrency cap), N18 (signature policy / distribution lists / continuity routing — build or hide), N22 (final read pass: fetch.go, mimeutil internals, oner wire format, migration SQL, console frontend, restore tooling), RLS on tenant tables (item 33 Stage-B), `/metrics` endpoint.

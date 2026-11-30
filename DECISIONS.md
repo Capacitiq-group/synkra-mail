@@ -75,3 +75,5 @@ manageable first release.
 | IMAP incremental NOTIFY diff | **Deferred** (item 36 partial: connection cap + idle deadline shipped) | `applyAndDiff` reload is correct but O(folder); incremental UID-diff is a performance refactor, not a correctness gap. |
 | Frontend token storage | **Deferred** (item 37) | httpOnly-cookie migration touches the whole auth surface; needs its own reviewed pass with CSRF. localStorage + short-lived sessions stands for now. |
 | Missing-feature gates | **Documented, not hidden** | Password reset (no mail-out flow), public signup, 465, plus-addressing: stay visible as open items in LAUNCH_READINESS §5 rather than being silently disabled. |
+
+| No /metrics endpoint | **Deleted `deploy/alerts.yml`** (fix-list v2 N20) | The alerts referenced `synkra_*` metrics that nothing exports — a monitoring file that can never fire is noise. When a `/metrics` endpoint ships, alert rules get written against real metric names. |
