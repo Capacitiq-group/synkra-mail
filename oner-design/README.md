@@ -12,15 +12,13 @@ Built against the *Component Library Build Specification* (see `docs/`). The spe
 | Theme runtime | `src/theme/ThemeProvider.tsx` | `ThemeProvider` (editing context), `SiteSystemRoot` (CSS custom properties + `data-language`), `useSiteSystem` |
 | Contracts | `src/contracts/` | Section definition/instance (§8.3), collection binding (§8.4), record schemas + `formatZAR` (§8.5), SA checkout presets (§8.6) |
 | Components | `src/components/` | Button, Field, Surface, TreatedImage, Pagination, Breadcrumbs, Header, Footer, EmptyState — one tree each, twelve layouts via `data-*` attributes |
-| Sections | `src/sections/` | Hero, About, Services, Gallery (first four of the 25-category catalog; each ships 12 variants) |
-| Styles | `src/styles/` | One file per token category + `sections.css`; language feel comes from CSS vars, per-language overrides from `[data-language]` |
-| Playground | `src/demo/App.tsx` | Onboarding steps 1–2: pick a language, pick styles (only what the language enables), switch section variants live |
+| Sections | `src/sections/` | **The complete §5 catalog — 32 section components, 294 variants, all 25 categories**: Hero, About, Services, Gallery, Portfolio, Shop catalog, Product detail, Cart, Checkout, Order confirmation, Newsletter (app:email), Team + member profile, Forms (app:forms), FAQ, Contact, Jobs board + job post (app:jobs), Pricing, Testimonials (hybrid), Stats band, Logo strip, CTA banner, Blog list + post (app:blog), Booking (app:bookings), and the utility set (404, search results, legal pages, POPIA consent, announcement bar, mobile nav) |
+| Styles | `src/styles/` | One file per token category + one per section domain; language feel comes from CSS vars, per-language overrides from `[data-language]` |
+| Playground | `src/demo/` | Registry-driven (`demo/registry.tsx`): every category renders with live SA demo content and app bindings; onboarding steps 1–2 pick the language and styles (only what the language enables) |
 
 ## Status
 
-Implemented: token system, theme runtime, 9 components, 4 section categories (48 variants), demo playground.
-
-Not yet built (catalog gap, tracked in `docs/COMPARISON.md`): Portfolio, Shop catalog, Product detail, Cart, Checkout, Order confirmation, Blog, Team, Forms, FAQ, Contact, Jobs board, Job post, Pricing, Testimonials, Stats band, Logo strip, CTA banner, Booking, Utility pages.
+**The full section catalog is built and verified**: 32 section components, 294 variants, 588 SSR combos (every variant × Aurora + Monolith) pass the smoke test; strict `tsc` and the production build are green. The comparison history lives in `docs/COMPARISON.md`.
 
 ## Commands
 

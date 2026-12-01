@@ -71,3 +71,14 @@ The zip is the **Oner site-builder front-end**, not webmail. `github.com/Capacit
 - `vite build`: 53 modules, green.
 - SSR smoke: playground renders end-to-end; **all 12 languages** produce a themed root with correct vars and `data-language`.
 - Headless browser: playground served from the production build, zero console errors; language switched Aurora → Monolith → Terminal live; computed styles verified (`--r-md: 0px`, button radius 0px under Monolith); screenshots reviewed.
+
+## 9. Addendum — catalog completed (2026-12-01, same day)
+
+The section-catalog gap from §6 is now closed. All remaining categories from §5.5–§5.25 are implemented:
+
+- **Commerce (surface:shop / app:shop / app:portfolio):** Portfolio (pf.* 12), Shop catalog (sp.* 12), Product detail (pd.* 12), Cart (ct.* 6), Checkout (ck.* 12 — preset-mapped, POPIA consent mandatory, SA delivery + payment options), Order confirmation (oc.* 4 — WhatsApp opt-in on every variant).
+- **Content (editor / app:blog / hybrid):** Team (tm.* 12), Member profile (mp.* 6), Blog list (bl.* 8) + Blog post (bp.* 8), Testimonials (ts.* 12, first-name+initial POPIA default), Stats band (st.* 6), Logo strip (lg.* 6), FAQ (fq.* 12, one shared schema).
+- **Engagement:** Newsletter (ns.* 12, app:email, consent + privacy link on every variant), Forms (fm.* 12, app:forms, fields follow the field token), Contact (cn.* 12, Forms-app block embedded), Pricing (pr.* 12, ZAR conventions), CTA banner (ct.* 8, WhatsApp variant SA-native), Jobs board (jb.* 12) + Job post (jd.* 12, app:jobs), Booking (bk.* 8, app:bookings, deposit-aware).
+- **Utility set (§6 additions):** 404 (nf.* 4), Search results (sr.* 6, friendly zero-state), Legal pages (lp.* 4), POPIA consent chrome (cc.* 4), Announcement bar (an.* 6), Mobile navigation (mn.* 6).
+
+**Totals: 32 section components, 294 variants.** Demo playground is registry-driven (`demo/registry.tsx`) with live SA demo content and app bindings for every bound category. Verification: strict `tsc` clean; production build green (53→~90 modules); SSR smoke renders **588 combos — every variant under Aurora and Monolith — zero undefined/NaN, zero throws**; headless-browser check of shop/checkout/cart/consent UIs clean with no console errors. Cart `ct.*` vs CTA banner `ct.*` keep their spec variant IDs; CSS/`data-*` namespacing (`data-cart` vs `data-ctb`) resolves the spec's prefix collision.

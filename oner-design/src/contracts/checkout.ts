@@ -4,7 +4,7 @@ export type DeliveryMethod = 'courier' | 'pudo' | 'collect' | 'digital';
 export type PaymentMethod = 'card' | 'eft' | 'snapscan' | 'payfast' | 'cash-on-delivery' | 'invoice';
 
 export interface CheckoutStep {
-  id: 'contact' | 'delivery' | 'payment' | 'review' | 'confirm';
+  id: 'contact' | 'address' | 'delivery' | 'payment' | 'review' | 'confirm';
   label: string;
 }
 
@@ -19,6 +19,8 @@ export interface CheckoutPreset {
 }
 
 const S = (id: CheckoutStep['id'], label: string): CheckoutStep => ({ id, label });
+
+export type CheckoutStepId = CheckoutStep['id'];
 
 export const CHECKOUT_PRESETS: CheckoutPreset[] = [
   {
