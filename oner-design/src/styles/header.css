@@ -1,0 +1,78 @@
+.hd { position:relative; z-index:20; background:var(--c-surface); border-bottom:var(--border-w) solid var(--c-border); }
+.hd__bar { display:flex; align-items:center; gap:1.5rem; max-width:1120px; margin-inline:auto; padding:1rem 1.25rem; }
+.hd__brand { font-family:var(--font-display); font-weight:var(--display-weight); font-size:1.2rem; text-decoration:none; white-space:nowrap; }
+.hd__nav { flex:1; }
+.hd__nav-list { display:flex; gap:1.5rem; align-items:center; }
+.hd__nav-list a {
+  text-decoration:none; font-size:.9rem; font-weight:500;
+  text-transform:var(--nav-transform); letter-spacing:var(--nav-tracking);
+}
+.hd__actions { display:flex; align-items:center; gap:.75rem; }
+.hd__announce {
+  text-align:center; font-size:.78rem; padding:.5rem 1rem; letter-spacing:.05em;
+  background:var(--c-primary); color:var(--c-primary-contrast);
+}
+.hd__utility {
+  display:flex; justify-content:space-between; gap:1rem; font-size:.75rem;
+  padding:.4rem 1.25rem; max-width:1120px; margin-inline:auto; color:var(--c-muted);
+  border-bottom:1px solid var(--c-border);
+}
+.hd__search { font:inherit; font-size:.85rem; padding:.5em .9em; border-radius:var(--r-pill); border:var(--border-w) solid var(--c-border); background:var(--c-surface-alt); }
+.hd__icon { position:relative; text-decoration:none; font-size:1.1rem; }
+.hd__badge {
+  position:absolute; top:-6px; right:-10px; font-size:.6rem; background:var(--c-accent);
+  color:var(--c-accent-contrast); border-radius:var(--r-pill); padding:0 .4em;
+}
+.hd__burger { font-size:1.2rem; background:none; border:0; cursor:pointer; color:inherit; }
+.hd__cta { padding:.6em 1.1em; font-size:.85rem; }
+
+/* --- twelve layouts (4.4) --- */
+.hd[data-hd="hd.centered"] .hd__bar { flex-wrap:wrap; justify-content:center; }
+.hd[data-hd="hd.centered"] .hd__brand { order:1; width:100%; text-align:center; }
+.hd[data-hd="hd.centered"] .hd__nav { order:2; flex:0 1 auto; }
+.hd[data-hd="hd.centered"] .hd__actions { order:3; }
+
+.hd[data-hd="hd.split"] .hd__bar { display:grid; grid-template-columns:1fr auto 1fr; }
+.hd[data-hd="hd.split"] .hd__brand { order:2; text-align:center; }
+.hd[data-hd="hd.split"] .hd__nav { order:1; }
+.hd[data-hd="hd.split"] .hd__actions { order:3; justify-self:end; }
+
+.hd[data-hd="hd.stacked"] .hd__bar { flex-direction:column; gap:.75rem; }
+.hd[data-hd="hd.stacked"] .hd__nav-list { justify-content:center; }
+
+.hd[data-hd="hd.icon-only"] .hd__nav { display:none; }
+
+.hd[data-hd="hd.mega"] .hd__nav-item { position:relative; }
+.hd__mega {
+  position:absolute; top:100%; left:0; min-width:15rem; padding:1rem;
+  background:var(--c-surface); border:var(--border-w) solid var(--c-border);
+  border-radius:var(--r-md); box-shadow:var(--shadow-2);
+  display:none; flex-direction:column; gap:.5rem; z-index:30;
+}
+.hd[data-hd="hd.mega"] .hd__nav-item:hover .hd__mega { display:flex; }
+
+.hd[data-hd="hd.sidebar"] {
+  position:sticky; top:0; height:100vh; width:15rem; border-right:var(--border-w) solid var(--c-border); border-bottom:0;
+}
+.hd[data-hd="hd.sidebar"] .hd__bar { flex-direction:column; align-items:flex-start; gap:1.5rem; padding-top:2rem; }
+.hd[data-hd="hd.sidebar"] .hd__nav-list { flex-direction:column; align-items:flex-start; gap:.9rem; }
+
+.hd[data-hd="hd.transparent"] {
+  position:absolute; inset:0 0 auto; background:transparent; border-bottom-color:transparent; color:#fff;
+}
+.hd[data-hd="hd.transparent"] .hd__search { background:rgba(255,255,255,.15); color:#fff; border-color:rgba(255,255,255,.3); }
+
+.hd[data-hd="hd.glass"] {
+  position:sticky; top:.75rem; margin:.75rem auto; max-width:1100px;
+  background:var(--c-glass); border:1px solid var(--c-glass-border); border-radius:var(--r-xl);
+  backdrop-filter:blur(var(--blur)) saturate(160%); -webkit-backdrop-filter:blur(var(--blur)) saturate(160%);
+  box-shadow:var(--shadow-2);
+}
+
+.hd[data-hd="hd.appbar"] .hd__bar { gap:1rem; }
+.hd[data-hd="hd.appbar"] .hd__search { flex:1; max-width:26rem; }
+
+[data-language="monolith"] .hd__bar { border-bottom:3px solid var(--c-text); }
+[data-language="terminal"] .hd__brand::after { content:"_"; animation:hd-blink 1.2s steps(1) infinite; }
+@keyframes hd-blink { 50% { opacity:0; } }
+[data-language="metro"] .hd__bar { padding-block:.65rem; }
